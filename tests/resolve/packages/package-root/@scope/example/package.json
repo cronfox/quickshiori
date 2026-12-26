@@ -1,0 +1,4 @@
+{
+    "main": "./wrong.js",
+    "exports": { ".": { "import": "./lib/entry.mjs", "default": "./wrong.js" } }
+}

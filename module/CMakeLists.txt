@@ -1,4 +1,7 @@
-# ── 构建 QuickJS 模块 DLL ──────────────────────────────────────────────────────
 add_subdirectory(ukadll)
-add_subdirectory(ukafmo)
-add_subdirectory(winrtmc)
+if(WIN32)
+    add_subdirectory(ukafmo)
+endif()
+if(QUICKSHIORI_WINRT)
+    add_subdirectory(winrtmc)
+endif()

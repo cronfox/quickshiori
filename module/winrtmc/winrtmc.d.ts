@@ -53,10 +53,13 @@ declare module 'winrtmc' {
     sourceAppUserModelId: string;
   }
 
-  export interface SessionDetail {
+  export interface SessionSummary {
     sessionId: number;
     isCurrent: boolean;
     sourceAppUserModelId: string;
+  }
+
+  export interface SessionDetail extends SessionSummary {
     metadata: MediaMetadata | null;
     playback: PlaybackInfo | null;
     timeline: TimelineInfo | null;
@@ -79,31 +82,28 @@ declare module 'winrtmc' {
     getTimelineInfo(): TimelineInfo | null;
     getSessionInfo(): SessionInfo;
 
-    /**
-     * Returns a list of available sessions.
-     * Implementation detail: returns basic info about sessions.
-     */
-    getAllSessions(): any[]; // Keeping any[] as the C++ implementation returns an array of objects but structure wasn't fully detailed in simple getAllSessions
+    /** Available sessions, or an empty list while the media service is unavailable. */
+    getAllSessions(): SessionSummary[];
 
     getAllSessionsDetailed(): SessionDetail[];
 
     getSessionDetail(sessionIdOrSource: number | string): SessionDetail | null;
 
-    // Controls for the current specialized session
-    play(): void;
-    pause(): void;
-    stop(): void;
-    next(): void;
-    prev(): void;
-    togglePlayPause(): void;
-    fastForward(): void;
-    rewind(): void;
-    channelUp(): void;
-    channelDown(): void;
-    seek(positionSeconds: number): void;
-    setPlaybackRate(rate: number): void;
-    setShuffle(enabled: boolean): void;
-    setRepeatMode(mode: "None" | "Track" | "List"): void;
+    // Controls report whether the request was dispatched, not eventual playback success.
+    play(): boolean;
+    pause(): boolean;
+    stop(): boolean;
+    next(): boolean;
+    prev(): boolean;
+    togglePlayPause(): boolean;
+    fastForward(): boolean;
+    rewind(): boolean;
+    channelUp(): boolean;
+    channelDown(): boolean;
+    seek(positionSeconds: number): boolean;
+    setPlaybackRate(rate: number): boolean;
+    setShuffle(enabled: boolean): boolean;
+    setRepeatMode(mode: "None" | "Track" | "List"): boolean;
 
     // Controls for specific sessions (by ID or Source App ID)
     playSession(sessionIdOrSource: number | string): boolean;
@@ -117,9 +117,11 @@ declare module 'winrtmc' {
     setShuffleSession(sessionIdOrSource: number | string, enabled: boolean): boolean;
     setRepeatModeSession(sessionIdOrSource: number | string, mode: "None" | "Track" | "List"): boolean;
 
-    // Events & Lifecycle
-    onChanged(callback: () => void): void;
+    /** Replace the callback for changes to the current session's cached snapshot. */
+    onChanged(callback: (this: MediaSession) => void): void;
+    /** Request an asynchronous update in addition to the regular one-second snapshots. */
     refresh(): boolean;
+    /** Invoke the callback once on this thread if there have been changes since the last poll. */
     poll(): void;
   }
 }

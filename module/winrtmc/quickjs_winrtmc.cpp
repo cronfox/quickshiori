@@ -5,1290 +5,411 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
-#include <windows.h>
-#include <winrt/Windows.Foundation.h>
-#include <winrt/Windows.Foundation.Collections.h>
-#include <winrt/Windows.Media.h>
-#include <winrt/Windows.Media.Control.h>
-#include <string>
-#include <atomic>
-#include <thread>
-#include <mutex>
-#include <condition_variable>
-#include <functional>
-#include <chrono>
-#include <cstdint>
-#include <vector>
+#include <cmath>
+#include <exception>
+#include <utility>
 
-extern "C" {
-#include "quickjs.h"
-}
+#include "media_worker.h"
+#include "quickjs_winrtmc.h"
 
-using namespace winrt;
-using namespace Windows::Media;
-using namespace Windows::Media::Control;
+namespace {
+using namespace media;
 
-// --- 类定义 ---
-static JSClassID js_media_session_class_id;
-
+// All QuickJS values, including the callback, belong to the VM thread only.
 struct MediaSessionData {
-    GlobalSystemMediaTransportControlsSession session{ nullptr };
-    GlobalSystemMediaTransportControlsSessionManager manager{ nullptr };
-    std::mutex session_mutex;
-
-    event_token token_prop_changed;
-    event_token token_playback_changed;
-    event_token token_timeline_changed;
-    event_token token_session_changed;
-    
-    // 缓存的元数据
-    std::mutex cache_mutex;
-    std::string cached_title;
-    std::string cached_subtitle;
-    std::string cached_artist;
-    std::string cached_album;
-    std::string cached_album_artist;
-    int32_t cached_track_number{ 0 };
-    int32_t cached_album_track_count{ 0 };
-    bool cached_has_thumbnail{ false };
-    std::vector<std::string> cached_genres;
-    std::string cached_source_app_id;
-    std::string cached_playback_status = "Unknown";
-    std::string cached_playback_type = "Unknown";
-
-    bool ctrl_play{ false };
-    bool ctrl_pause{ false };
-    bool ctrl_stop{ false };
-    bool ctrl_record{ false };
-    bool ctrl_next{ false };
-    bool ctrl_prev{ false };
-    bool ctrl_fast_forward{ false };
-    bool ctrl_rewind{ false };
-    bool ctrl_channel_up{ false };
-    bool ctrl_channel_down{ false };
-
-    double timeline_start_sec{ 0.0 };
-    double timeline_end_sec{ 0.0 };
-    double timeline_min_seek_sec{ 0.0 };
-    double timeline_max_seek_sec{ 0.0 };
-    double timeline_position_sec{ 0.0 };
-    int64_t timeline_last_updated_ticks{ 0 };
-
-    std::atomic<bool> cache_valid{ false };
-    std::atomic<bool> playback_valid{ false };
-    std::atomic<bool> timeline_valid{ false };
-    
-    // 同步标志
-    std::atomic<bool> session_ready{ false };
-    std::atomic<bool> destroyed{ false };
-
-    std::mutex bg_task_mutex;
-    std::condition_variable bg_task_cv;
-    uint32_t bg_task_count{ 0 };
-    
-    // 变更通知
-    std::atomic<bool> metadata_changed{ false };
-    JSValue on_changed_callback = JS_UNDEFINED;
-    
-    ~MediaSessionData() {
-        GlobalSystemMediaTransportControlsSession local_session{ nullptr };
-        GlobalSystemMediaTransportControlsSessionManager local_manager{ nullptr };
-        {
-            std::lock_guard<std::mutex> session_lock(session_mutex);
-            local_session = session;
-            local_manager = manager;
-        }
-
-        if (local_session && token_prop_changed.value) {
-            local_session.MediaPropertiesChanged(token_prop_changed);
-        }
-        if (local_session && token_playback_changed.value) {
-            local_session.PlaybackInfoChanged(token_playback_changed);
-        }
-        if (local_session && token_timeline_changed.value) {
-            local_session.TimelinePropertiesChanged(token_timeline_changed);
-        }
-        if (local_manager && token_session_changed.value) {
-            local_manager.CurrentSessionChanged(token_session_changed);
-        }
-        // on_changed_callback 会在 finalizer 中释放
-    }
+    MediaWorker worker;
+    JSValue callback = JS_UNDEFINED;
 };
 
-static bool TryBeginBackgroundTask(MediaSessionData* data) {
-    std::lock_guard<std::mutex> lock(data->bg_task_mutex);
-    if (data->destroyed.load(std::memory_order_acquire)) {
-        return false;
-    }
-    ++data->bg_task_count;
-    return true;
-}
+struct JsException {};
 
-static void EndBackgroundTask(MediaSessionData* data) {
-    {
-        std::lock_guard<std::mutex> lock(data->bg_task_mutex);
-        if (data->bg_task_count > 0) {
-            --data->bg_task_count;
+class Value {
+public:
+    Value(JSContext* ctx, JSValue value) : ctx(ctx), value(value) {
+        if (JS_IsException(value)) throw JsException{};
+    }
+    Value(const Value&) = delete;
+    Value& operator=(const Value&) = delete;
+    ~Value() { JS_FreeValue(ctx, value); }
+    JSValue get() const { return value; }
+    JSValue release() { return std::exchange(value, JS_UNDEFINED); }
+
+    void set(const char* key, JSValue field) {
+        if (JS_IsException(field) || JS_DefinePropertyValueStr(ctx, value, key, field, JS_PROP_C_W_E) < 0) {
+            throw JsException{};
         }
     }
-    data->bg_task_cv.notify_all();
-}
-
-static void WaitForBackgroundTasks(MediaSessionData* data) {
-    std::unique_lock<std::mutex> lock(data->bg_task_mutex);
-    data->bg_task_cv.wait(lock, [data]() {
-        return data->bg_task_count == 0;
-    });
-}
-
-static bool RunOnWinRTThread(MediaSessionData* data, std::function<void()> fn) {
-    if (!TryBeginBackgroundTask(data)) {
-        return false;
-    }
-
-    std::thread([data, fn = std::move(fn)]() mutable {
-        try {
-            winrt::init_apartment(apartment_type::multi_threaded);
-        } catch (...) {
+    void append(uint32_t index, JSValue item) {
+        if (JS_IsException(item) || JS_DefinePropertyValueUint32(ctx, value, index, item, JS_PROP_C_W_E) < 0) {
+            throw JsException{};
         }
-        try {
-            if (!data->destroyed.load(std::memory_order_acquire)) {
-                fn();
-            }
-        } catch (...) {
-        }
-        EndBackgroundTask(data);
-    }).detach();
-
-    return true;
-}
-
-static GlobalSystemMediaTransportControlsSession GetSessionSnapshot(MediaSessionData* data) {
-    std::lock_guard<std::mutex> lock(data->session_mutex);
-    return data->session;
-}
-
-static GlobalSystemMediaTransportControlsSessionManager GetManagerSnapshot(MediaSessionData* data) {
-    std::lock_guard<std::mutex> lock(data->session_mutex);
-    return data->manager;
-}
-
-static void SetSession(MediaSessionData* data, GlobalSystemMediaTransportControlsSession const& session) {
-    std::lock_guard<std::mutex> lock(data->session_mutex);
-    data->session = session;
-    if (session) {
-        data->cached_source_app_id = winrt::to_string(session.SourceAppUserModelId());
-    } else {
-        data->cached_source_app_id.clear();
     }
+
+private:
+    JSContext* ctx;
+    JSValue value;
+};
+
+static JSValue text(JSContext* ctx, std::string_view value) {
+    return JS_NewStringLen(ctx, value.data(), value.size());
 }
 
-static std::string PlaybackStatusToString(GlobalSystemMediaTransportControlsSessionPlaybackStatus status) {
-    switch (status) {
-    case GlobalSystemMediaTransportControlsSessionPlaybackStatus::Closed:
-        return "Closed";
-    case GlobalSystemMediaTransportControlsSessionPlaybackStatus::Opened:
-        return "Opened";
-    case GlobalSystemMediaTransportControlsSessionPlaybackStatus::Changing:
-        return "Changing";
-    case GlobalSystemMediaTransportControlsSessionPlaybackStatus::Stopped:
-        return "Stopped";
-    case GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing:
-        return "Playing";
-    case GlobalSystemMediaTransportControlsSessionPlaybackStatus::Paused:
-        return "Paused";
-    default:
-        return "Unknown";
-    }
+static std::string read_string(JSContext* ctx, JSValueConst value) {
+    size_t length;
+    const char* data = JS_ToCStringLen(ctx, &length, value);
+    if (!data) throw JsException{};
+    auto free_data = [ctx](const char* p) { JS_FreeCString(ctx, p); };
+    std::unique_ptr<const char, decltype(free_data)> owner(data, free_data);
+    return std::string(data, length);
 }
 
-static std::string PlaybackTypeToString(MediaPlaybackType type) {
-    switch (type) {
-    case MediaPlaybackType::Music:
-        return "Music";
-    case MediaPlaybackType::Video:
-        return "Video";
-    case MediaPlaybackType::Image:
-        return "Image";
-    default:
-        return "Unknown";
-    }
-}
-
-static std::string RepeatModeToString(MediaPlaybackAutoRepeatMode mode) {
-    switch (mode) {
-    case MediaPlaybackAutoRepeatMode::None:
-        return "None";
-    case MediaPlaybackAutoRepeatMode::Track:
-        return "Track";
-    case MediaPlaybackAutoRepeatMode::List:
-        return "List";
-    default:
-        return "None";
-    }
-}
-
-static bool ParseRepeatMode(std::string const& text, MediaPlaybackAutoRepeatMode& mode) {
-    if (text == "None" || text == "none") {
-        mode = MediaPlaybackAutoRepeatMode::None;
-        return true;
-    }
-    if (text == "Track" || text == "track") {
-        mode = MediaPlaybackAutoRepeatMode::Track;
-        return true;
-    }
-    if (text == "List" || text == "list") {
-        mode = MediaPlaybackAutoRepeatMode::List;
-        return true;
-    }
-    return false;
-}
-
-static Windows::Foundation::TimeSpan SecondsToTimeSpan(double seconds) {
-    if (seconds < 0.0) {
-        seconds = 0.0;
-    }
-    return Windows::Foundation::TimeSpan{ static_cast<int64_t>(seconds * 10000000.0) };
-}
-
-static double TimeSpanToSeconds(Windows::Foundation::TimeSpan const& ts) {
-    return static_cast<double>(ts.count()) / 10000000.0;
-}
-
-static JSValue BuildMetadataObjectFromProperties(JSContext* ctx, GlobalSystemMediaTransportControlsSessionMediaProperties const& props) {
-    JSValue obj = JS_NewObject(ctx);
-    auto title = winrt::to_string(props.Title());
-    auto subtitle = winrt::to_string(props.Subtitle());
-    auto artist = winrt::to_string(props.Artist());
-    auto album = winrt::to_string(props.AlbumTitle());
-    auto album_artist = winrt::to_string(props.AlbumArtist());
-
-    JS_SetPropertyStr(ctx, obj, "title", JS_NewString(ctx, title.c_str()));
-    JS_SetPropertyStr(ctx, obj, "subtitle", JS_NewString(ctx, subtitle.c_str()));
-    JS_SetPropertyStr(ctx, obj, "artist", JS_NewString(ctx, artist.c_str()));
-    JS_SetPropertyStr(ctx, obj, "album", JS_NewString(ctx, album.c_str()));
-    JS_SetPropertyStr(ctx, obj, "albumTitle", JS_NewString(ctx, album.c_str()));
-    JS_SetPropertyStr(ctx, obj, "albumArtist", JS_NewString(ctx, album_artist.c_str()));
-    JS_SetPropertyStr(ctx, obj, "trackNumber", JS_NewInt32(ctx, props.TrackNumber()));
-    JS_SetPropertyStr(ctx, obj, "hasThumbnail", JS_NewBool(ctx, !!props.Thumbnail()));
-
-    JSValue genres = JS_NewArray(ctx);
+static JSValue metadata_object(JSContext* ctx, const std::optional<Metadata>& metadata) {
+    if (!metadata) return JS_NULL;
+    Value obj(ctx, JS_NewObject(ctx));
+    obj.set("title", text(ctx, metadata->title));
+    obj.set("subtitle", text(ctx, metadata->subtitle));
+    obj.set("artist", text(ctx, metadata->artist));
+    obj.set("album", text(ctx, metadata->album));
+    obj.set("albumTitle", text(ctx, metadata->album));
+    obj.set("albumArtist", text(ctx, metadata->album_artist));
+    obj.set("trackNumber", JS_NewInt32(ctx, metadata->track_number));
+    obj.set("albumTrackCount", JS_NewInt32(ctx, metadata->album_track_count));
+    obj.set("hasThumbnail", JS_NewBool(ctx, metadata->has_thumbnail));
+    Value genres(ctx, JS_NewArray(ctx));
     uint32_t index = 0;
-    for (auto const& genre : props.Genres()) {
-        auto s = winrt::to_string(genre);
-        JS_SetPropertyUint32(ctx, genres, index++, JS_NewString(ctx, s.c_str()));
-    }
-    JS_SetPropertyStr(ctx, obj, "genres", genres);
-
-    return obj;
+    for (const auto& genre : metadata->genres) genres.append(index++, text(ctx, genre));
+    obj.set("genres", genres.release());
+    return obj.release();
 }
 
-static JSValue BuildSessionDetailObject(JSContext* ctx, GlobalSystemMediaTransportControlsSession const& session, uint32_t session_id, bool is_current) {
-    JSValue obj = JS_NewObject(ctx);
-    JS_SetPropertyStr(ctx, obj, "sessionId", JS_NewUint32(ctx, session_id));
-    JS_SetPropertyStr(ctx, obj, "isCurrent", JS_NewBool(ctx, is_current));
+static JSValue playback_object(JSContext* ctx, const std::optional<Playback>& playback) {
+    if (!playback) return JS_NULL;
+    Value obj(ctx, JS_NewObject(ctx));
+    obj.set("status", text(ctx, playback->status));
+    obj.set("type", text(ctx, playback->type));
+    obj.set("playbackRate", playback->rate ? JS_NewFloat64(ctx, *playback->rate) : JS_NULL);
+    obj.set("shuffle", playback->shuffle ? JS_NewBool(ctx, *playback->shuffle) : JS_NULL);
+    obj.set("repeatMode", playback->repeat ? text(ctx, *playback->repeat) : JS_NULL);
+    Value controls(ctx, JS_NewObject(ctx));
+    controls.set("play", JS_NewBool(ctx, playback->play));
+    controls.set("pause", JS_NewBool(ctx, playback->pause));
+    controls.set("stop", JS_NewBool(ctx, playback->stop));
+    controls.set("record", JS_NewBool(ctx, playback->record));
+    controls.set("next", JS_NewBool(ctx, playback->next));
+    controls.set("prev", JS_NewBool(ctx, playback->prev));
+    controls.set("fastForward", JS_NewBool(ctx, playback->fast_forward));
+    controls.set("rewind", JS_NewBool(ctx, playback->rewind));
+    controls.set("channelUp", JS_NewBool(ctx, playback->channel_up));
+    controls.set("channelDown", JS_NewBool(ctx, playback->channel_down));
+    obj.set("controls", controls.release());
+    return obj.release();
+}
 
-    auto source = winrt::to_string(session.SourceAppUserModelId());
-    JS_SetPropertyStr(ctx, obj, "sourceAppUserModelId", JS_NewString(ctx, source.c_str()));
+static JSValue timeline_object(JSContext* ctx, const std::optional<Timeline>& timeline) {
+    if (!timeline) return JS_NULL;
+    Value obj(ctx, JS_NewObject(ctx));
+    obj.set("start", JS_NewFloat64(ctx, timeline->start));
+    obj.set("end", JS_NewFloat64(ctx, timeline->end));
+    obj.set("minSeek", JS_NewFloat64(ctx, timeline->min_seek));
+    obj.set("maxSeek", JS_NewFloat64(ctx, timeline->max_seek));
+    obj.set("position", JS_NewFloat64(ctx, timeline->position));
+    obj.set("lastUpdatedTicks", JS_NewFloat64(ctx, static_cast<double>(timeline->updated)));
+    return obj.release();
+}
 
-    try {
-        auto props = session.TryGetMediaPropertiesAsync().get();
-        if (props) {
-            JS_SetPropertyStr(ctx, obj, "metadata", BuildMetadataObjectFromProperties(ctx, props));
+static JSValue session_object(JSContext* ctx, const Session& session, bool detailed) {
+    Value obj(ctx, JS_NewObject(ctx));
+    obj.set("sessionId", JS_NewUint32(ctx, session.id));
+    obj.set("isCurrent", JS_NewBool(ctx, session.current));
+    obj.set("sourceAppUserModelId", text(ctx, session.source));
+    if (detailed) {
+        obj.set("metadata", metadata_object(ctx, session.metadata));
+        obj.set("playback", playback_object(ctx, session.playback));
+        obj.set("timeline", timeline_object(ctx, session.timeline));
+    }
+    return obj.release();
+}
+
+static Target read_target(JSContext* ctx, JSValueConst arg) {
+    if (JS_IsString(arg)) return read_string(ctx, arg);
+    if (!JS_IsNumber(arg)) {
+        JS_ThrowTypeError(ctx, "Expected a numeric session ID or source application ID string");
+        throw JsException{};
+    }
+    double id;
+    if (JS_ToFloat64(ctx, &id, arg) < 0) throw JsException{};
+    if (!std::isfinite(id) || id < 0 || id > UINT32_MAX || std::trunc(id) != id) {
+        JS_ThrowRangeError(ctx, "Invalid session ID");
+        throw JsException{};
+    }
+    return static_cast<uint32_t>(id);
+}
+
+struct Call {
+    JSContext* ctx;
+    JSValueConst self;
+    MediaSessionData& data;
+    int argc;
+    JSValueConst* argv;
+};
+
+template<Action action, bool targeted = false>
+static JSValue control(const Call& call) {
+    auto* ctx = call.ctx;
+    constexpr int argument = targeted ? 1 : 0;
+    constexpr bool has_value = action == Action::Rate || action == Action::Seek ||
+        action == Action::Shuffle || action == Action::Repeat;
+    if (call.argc < argument + has_value) return JS_ThrowTypeError(ctx, "Missing control argument");
+    Target target;
+    if constexpr (targeted) target = read_target(ctx, call.argv[0]);
+    Command command{ action };
+    if constexpr (action == Action::Rate || action == Action::Seek) {
+        double number;
+        if (JS_ToFloat64(ctx, &number, call.argv[argument]) < 0) return JS_EXCEPTION;
+        if (!std::isfinite(number)) return JS_ThrowRangeError(ctx, "Expected a finite number");
+        if constexpr (action == Action::Rate) {
+            if (number <= 0) return JS_ThrowRangeError(ctx, "Playback rate must be positive");
+            command.rate = number;
         } else {
-            JS_SetPropertyStr(ctx, obj, "metadata", JS_NULL);
+            double ticks = number > 0 ? number * 10000000.0 : 0;
+            if (ticks >= 0x1p63) return JS_ThrowRangeError(ctx, "Position is too large");
+            command.ticks = static_cast<int64_t>(ticks);
         }
-    } catch (...) {
-        JS_SetPropertyStr(ctx, obj, "metadata", JS_NULL);
+    } else if constexpr (action == Action::Shuffle) {
+        command.shuffle = JS_ToBool(ctx, call.argv[argument]) != 0;
+    } else if constexpr (action == Action::Repeat) {
+        auto mode = read_string(ctx, call.argv[argument]);
+        if (mode == "None" || mode == "none") command.repeat = RepeatMode::None;
+        else if (mode == "Track" || mode == "track") command.repeat = RepeatMode::Track;
+        else if (mode == "List" || mode == "list") command.repeat = RepeatMode::List;
+        else return JS_ThrowRangeError(ctx, "Repeat mode must be None, Track or List");
     }
-
-    try {
-        auto info = session.GetPlaybackInfo();
-        JSValue playback = JS_NewObject(ctx);
-        JS_SetPropertyStr(ctx, playback, "status", JS_NewString(ctx, PlaybackStatusToString(info.PlaybackStatus()).c_str()));
-        auto playback_type = info.PlaybackType();
-        JS_SetPropertyStr(ctx, playback, "type", JS_NewString(ctx, playback_type ? PlaybackTypeToString(playback_type.Value()).c_str() : "Unknown"));
-
-        auto rate = info.PlaybackRate();
-        JS_SetPropertyStr(ctx, playback, "playbackRate", rate ? JS_NewFloat64(ctx, rate.Value()) : JS_NULL);
-        auto shuffle = info.IsShuffleActive();
-        JS_SetPropertyStr(ctx, playback, "shuffle", shuffle ? JS_NewBool(ctx, shuffle.Value()) : JS_NULL);
-        auto repeat = info.AutoRepeatMode();
-        JS_SetPropertyStr(ctx, playback, "repeatMode", repeat ? JS_NewString(ctx, RepeatModeToString(repeat.Value()).c_str()) : JS_NULL);
-
-        auto controls = info.Controls();
-        JSValue controls_obj = JS_NewObject(ctx);
-        JS_SetPropertyStr(ctx, controls_obj, "play", JS_NewBool(ctx, controls.IsPlayEnabled()));
-        JS_SetPropertyStr(ctx, controls_obj, "pause", JS_NewBool(ctx, controls.IsPauseEnabled()));
-        JS_SetPropertyStr(ctx, controls_obj, "stop", JS_NewBool(ctx, controls.IsStopEnabled()));
-        JS_SetPropertyStr(ctx, controls_obj, "record", JS_NewBool(ctx, controls.IsRecordEnabled()));
-        JS_SetPropertyStr(ctx, controls_obj, "next", JS_NewBool(ctx, controls.IsNextEnabled()));
-        JS_SetPropertyStr(ctx, controls_obj, "prev", JS_NewBool(ctx, controls.IsPreviousEnabled()));
-        JS_SetPropertyStr(ctx, controls_obj, "fastForward", JS_NewBool(ctx, controls.IsFastForwardEnabled()));
-        JS_SetPropertyStr(ctx, controls_obj, "rewind", JS_NewBool(ctx, controls.IsRewindEnabled()));
-        JS_SetPropertyStr(ctx, controls_obj, "channelUp", JS_NewBool(ctx, controls.IsChannelUpEnabled()));
-        JS_SetPropertyStr(ctx, controls_obj, "channelDown", JS_NewBool(ctx, controls.IsChannelDownEnabled()));
-        JS_SetPropertyStr(ctx, playback, "controls", controls_obj);
-
-        JS_SetPropertyStr(ctx, obj, "playback", playback);
-    } catch (...) {
-        JS_SetPropertyStr(ctx, obj, "playback", JS_NULL);
-    }
-
-    try {
-        auto timeline = session.GetTimelineProperties();
-        JSValue timeline_obj = JS_NewObject(ctx);
-        JS_SetPropertyStr(ctx, timeline_obj, "start", JS_NewFloat64(ctx, TimeSpanToSeconds(timeline.StartTime())));
-        JS_SetPropertyStr(ctx, timeline_obj, "end", JS_NewFloat64(ctx, TimeSpanToSeconds(timeline.EndTime())));
-        JS_SetPropertyStr(ctx, timeline_obj, "minSeek", JS_NewFloat64(ctx, TimeSpanToSeconds(timeline.MinSeekTime())));
-        JS_SetPropertyStr(ctx, timeline_obj, "maxSeek", JS_NewFloat64(ctx, TimeSpanToSeconds(timeline.MaxSeekTime())));
-        JS_SetPropertyStr(ctx, timeline_obj, "position", JS_NewFloat64(ctx, TimeSpanToSeconds(timeline.Position())));
-        auto last_updated = timeline.LastUpdatedTime();
-        JS_SetPropertyStr(ctx, timeline_obj, "lastUpdatedTicks", JS_NewFloat64(ctx, static_cast<double>(last_updated.time_since_epoch().count())));
-        JS_SetPropertyStr(ctx, obj, "timeline", timeline_obj);
-    } catch (...) {
-        JS_SetPropertyStr(ctx, obj, "timeline", JS_NULL);
-    }
-
-    return obj;
+    return JS_NewBool(ctx, call.data.worker.control(target, command));
 }
 
-static bool ResolveTargetSession(JSContext* ctx, MediaSessionData* data, JSValueConst arg, GlobalSystemMediaTransportControlsSession& out_session) {
-    auto manager = GetManagerSnapshot(data);
-    if (!manager) {
-        return false;
-    }
-
-    try {
-        auto sessions = manager.GetSessions();
-        if (JS_IsNumber(arg)) {
-            uint32_t session_id = 0;
-            if (JS_ToUint32(ctx, &session_id, arg) != 0) {
-                return false;
-            }
-            if (session_id >= sessions.Size()) {
-                return false;
-            }
-            out_session = sessions.GetAt(session_id);
-            return !!out_session;
-        }
-
-        const char* source_cstr = JS_ToCString(ctx, arg);
-        if (!source_cstr) {
-            return false;
-        }
-        std::string source(source_cstr);
-        JS_FreeCString(ctx, source_cstr);
-
-        for (auto const& session : sessions) {
-            auto id = winrt::to_string(session.SourceAppUserModelId());
-            if (id == source) {
-                out_session = session;
-                return true;
-            }
-        }
-    } catch (...) {
-    }
-    return false;
+template<std::string Metadata::*field>
+static JSValue metadata_field(const Call& call) {
+    auto snapshot = call.data.worker.snapshot();
+    if (!snapshot || !snapshot->metadata) return JS_NewString(call.ctx, "");
+    return text(call.ctx, (*snapshot->metadata).*field);
 }
 
-static JSValue js_media_session_control_target_common(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv,
-    std::function<void(GlobalSystemMediaTransportControlsSession const&)> call) {
-    auto* data = static_cast<MediaSessionData*>(JS_GetOpaque2(ctx, this_val, js_media_session_class_id));
+static JSValue get_session_info(const Call& call) {
+    auto snapshot = call.data.worker.snapshot();
+    auto* ctx = call.ctx;
+    Value obj(ctx, JS_NewObject(ctx));
+    obj.set("ready", JS_NewBool(ctx, !!snapshot));
+    obj.set("hasSession", JS_NewBool(ctx, snapshot && snapshot->current));
+    obj.set("sourceAppUserModelId", snapshot ? text(ctx, snapshot->source) : JS_NewString(ctx, ""));
+    return obj.release();
+}
+
+template<bool detailed>
+static JSValue list_sessions(const Call& call) {
+    Value array(call.ctx, JS_NewArray(call.ctx));
+    uint32_t index = 0;
+    for (const auto& session : call.data.worker.list(detailed)) {
+        array.append(index++, session_object(call.ctx, session, detailed));
+    }
+    return array.release();
+}
+
+static JSValue session_detail(const Call& call) {
+    if (!call.argc) return JS_ThrowTypeError(call.ctx, "Expected a session ID or source application ID");
+    auto session = call.data.worker.detail(read_target(call.ctx, call.argv[0]));
+    return session ? session_object(call.ctx, *session, true) : JS_NULL;
+}
+
+static JSValue on_changed(const Call& call) {
+    if (!call.argc || !JS_IsFunction(call.ctx, call.argv[0])) {
+        return JS_ThrowTypeError(call.ctx, "Callback must be a function");
+    }
+    JS_FreeValue(call.ctx, std::exchange(call.data.callback, JS_DupValue(call.ctx, call.argv[0])));
+    return JS_UNDEFINED;
+}
+
+static JSValue poll(const Call& call) {
+    if (call.data.worker.take_change() && !JS_IsUndefined(call.data.callback)) {
+        // A callback can replace itself. Keep it alive until JS_Call returns,
+        // and propagate any exception to the caller of poll().
+        Value callback(call.ctx, JS_DupValue(call.ctx, call.data.callback));
+        Value result(call.ctx, JS_Call(call.ctx, callback.get(), call.self, 0, nullptr));
+    }
+    return JS_UNDEFINED;
+}
+
+static JSValue get_ready(const Call& call) {
+    return JS_NewBool(call.ctx, !!call.data.worker.snapshot());
+}
+
+static JSValue has_session(const Call& call) {
+    auto snapshot = call.data.worker.snapshot();
+    return JS_NewBool(call.ctx, snapshot && snapshot->current);
+}
+
+static JSValue source_app(const Call& call) {
+    auto snapshot = call.data.worker.snapshot();
+    return snapshot ? text(call.ctx, snapshot->source) : JS_NewString(call.ctx, "");
+}
+
+static JSValue get_metadata(const Call& call) {
+    auto snapshot = call.data.worker.snapshot();
+    return snapshot ? metadata_object(call.ctx, snapshot->metadata) : JS_NULL;
+}
+
+static JSValue get_playback(const Call& call) {
+    auto snapshot = call.data.worker.snapshot();
+    return snapshot ? playback_object(call.ctx, snapshot->playback) : JS_NULL;
+}
+
+static JSValue get_timeline(const Call& call) {
+    auto snapshot = call.data.worker.snapshot();
+    return snapshot ? timeline_object(call.ctx, snapshot->timeline) : JS_NULL;
+}
+
+static JSValue refresh(const Call& call) {
+    return JS_NewBool(call.ctx, call.data.worker.refresh());
+}
+
+// QuickJS-NG allocates 16-bit class IDs per runtime. Carry that ID with
+// each function, never in a process-wide variable shared by unrelated VMs.
+template<JSValue (*method)(const Call&)>
+static JSValue invoke(JSContext* ctx, JSValueConst self, int argc, JSValueConst* argv, int magic) try {
+    auto* data = static_cast<MediaSessionData*>(JS_GetOpaque2(ctx, self, static_cast<uint16_t>(magic)));
     if (!data) return JS_EXCEPTION;
-    if (argc < 1) {
-        return JS_ThrowTypeError(ctx, "sessionId(number) or sourceAppUserModelId(string) is required");
-    }
-
-    GlobalSystemMediaTransportControlsSession target{ nullptr };
-    if (!ResolveTargetSession(ctx, data, argv[0], target) || !target) {
-        return JS_FALSE;
-    }
-
-    if (!RunOnWinRTThread(data, [target, call = std::move(call)]() mutable {
-        call(target);
-    })) {
-        return JS_FALSE;
-    }
-    return JS_TRUE;
+    return method(Call{ ctx, self, *data, argc, argv });
+} catch (const JsException&) {
+    return JS_EXCEPTION;
+} catch (const std::bad_alloc&) {
+    return JS_ThrowOutOfMemory(ctx);
+} catch (const std::exception& e) {
+    return JS_ThrowPlainError(ctx, "MediaSession: %s", e.what());
 }
 
-// --- 更新元数据缓存（在后台线程中调用） ---
-static void UpdateMetadataCache(MediaSessionData* data, GlobalSystemMediaTransportControlsSession const& session) {
-    try {
-        if (data->destroyed.load(std::memory_order_acquire)) return;
-        if (!session) {
-            data->cache_valid.store(false, std::memory_order_release);
-            return;
-        }
-        
-        auto props = session.TryGetMediaPropertiesAsync().get();
-        if (data->destroyed.load(std::memory_order_acquire)) return;
-        if (props) {
-            std::lock_guard<std::mutex> lock(data->cache_mutex);
-            data->cached_title = winrt::to_string(props.Title());
-            data->cached_subtitle = winrt::to_string(props.Subtitle());
-            data->cached_artist = winrt::to_string(props.Artist());
-            data->cached_album = winrt::to_string(props.AlbumTitle());
-            data->cached_album_artist = winrt::to_string(props.AlbumArtist());
-            data->cached_track_number = props.TrackNumber();
-            data->cached_album_track_count = props.AlbumTrackCount();
-            data->cached_has_thumbnail = !!props.Thumbnail();
-            data->cached_genres.clear();
-            for (auto const& genre : props.Genres()) {
-                data->cached_genres.emplace_back(winrt::to_string(genre));
-            }
-            data->cache_valid.store(true, std::memory_order_release);
-        }
-    } catch (...) {
-        if (!data->destroyed.load(std::memory_order_acquire))
-            data->cache_valid.store(false, std::memory_order_release);
-    }
+static JSValue construct(JSContext* ctx, JSValueConst target, int, JSValueConst*, int magic) try {
+    Value proto(ctx, JS_GetPropertyStr(ctx, target, "prototype"));
+    Value obj(ctx, JS_NewObjectProtoClass(ctx, proto.get(), static_cast<uint16_t>(magic)));
+    auto data = std::make_unique<MediaSessionData>();
+    if (JS_SetOpaque(obj.get(), data.get()) < 0) return JS_ThrowInternalError(ctx, "Invalid MediaSession class");
+    data.release();
+    return obj.release();
+} catch (const JsException&) {
+    return JS_EXCEPTION;
+} catch (const std::bad_alloc&) {
+    return JS_ThrowOutOfMemory(ctx);
+} catch (const std::exception& e) {
+    return JS_ThrowPlainError(ctx, "Cannot start MediaSession: %s", e.what());
 }
 
-static void UpdatePlaybackCache(MediaSessionData* data, GlobalSystemMediaTransportControlsSession const& session) {
-    try {
-        if (data->destroyed.load(std::memory_order_acquire)) return;
-        if (!session) {
-            data->playback_valid.store(false, std::memory_order_release);
-            return;
-        }
-
-        auto info = session.GetPlaybackInfo();
-        auto controls = info.Controls();
-        std::lock_guard<std::mutex> lock(data->cache_mutex);
-        data->cached_playback_status = PlaybackStatusToString(info.PlaybackStatus());
-        auto playback_type = info.PlaybackType();
-        data->cached_playback_type = playback_type ? PlaybackTypeToString(playback_type.Value()) : "Unknown";
-        data->ctrl_play = controls.IsPlayEnabled();
-        data->ctrl_pause = controls.IsPauseEnabled();
-        data->ctrl_stop = controls.IsStopEnabled();
-        data->ctrl_record = controls.IsRecordEnabled();
-        data->ctrl_next = controls.IsNextEnabled();
-        data->ctrl_prev = controls.IsPreviousEnabled();
-        data->ctrl_fast_forward = controls.IsFastForwardEnabled();
-        data->ctrl_rewind = controls.IsRewindEnabled();
-        data->ctrl_channel_up = controls.IsChannelUpEnabled();
-        data->ctrl_channel_down = controls.IsChannelDownEnabled();
-        data->playback_valid.store(true, std::memory_order_release);
-    } catch (...) {
-        if (!data->destroyed.load(std::memory_order_acquire)) {
-            data->playback_valid.store(false, std::memory_order_release);
-        }
-    }
+static void mark(JSRuntime* rt, JSValueConst obj, JS_MarkFunc* mark_func) {
+    auto* data = static_cast<MediaSessionData*>(JS_GetOpaque(obj, JS_GetClassID(obj)));
+    if (data) JS_MarkValue(rt, data->callback, mark_func);
 }
 
-static void UpdateTimelineCache(MediaSessionData* data, GlobalSystemMediaTransportControlsSession const& session) {
-    try {
-        if (data->destroyed.load(std::memory_order_acquire)) return;
-        if (!session) {
-            data->timeline_valid.store(false, std::memory_order_release);
-            return;
-        }
-
-        auto timeline = session.GetTimelineProperties();
-        std::lock_guard<std::mutex> lock(data->cache_mutex);
-        data->timeline_start_sec = TimeSpanToSeconds(timeline.StartTime());
-        data->timeline_end_sec = TimeSpanToSeconds(timeline.EndTime());
-        data->timeline_min_seek_sec = TimeSpanToSeconds(timeline.MinSeekTime());
-        data->timeline_max_seek_sec = TimeSpanToSeconds(timeline.MaxSeekTime());
-        data->timeline_position_sec = TimeSpanToSeconds(timeline.Position());
-        auto last_updated = timeline.LastUpdatedTime();
-        data->timeline_last_updated_ticks = last_updated.time_since_epoch().count();
-        data->timeline_valid.store(true, std::memory_order_release);
-    } catch (...) {
-        if (!data->destroyed.load(std::memory_order_acquire)) {
-            data->timeline_valid.store(false, std::memory_order_release);
-        }
-    }
-}
-
-static void RefreshAllCaches(MediaSessionData* data) {
-    if (data->destroyed.load(std::memory_order_acquire)) return;
-    auto session = GetSessionSnapshot(data);
-    UpdateMetadataCache(data, session);
-    UpdatePlaybackCache(data, session);
-    UpdateTimelineCache(data, session);
-}
-
-static JSValue BuildPlaybackInfoObject(JSContext* ctx, MediaSessionData* data) {
-    if (!data->playback_valid.load(std::memory_order_acquire)) {
-        return JS_NULL;
-    }
-
-    std::lock_guard<std::mutex> lock(data->cache_mutex);
-    JSValue obj = JS_NewObject(ctx);
-    JS_SetPropertyStr(ctx, obj, "status", JS_NewString(ctx, data->cached_playback_status.c_str()));
-    JS_SetPropertyStr(ctx, obj, "type", JS_NewString(ctx, data->cached_playback_type.c_str()));
-
-    JSValue controls = JS_NewObject(ctx);
-    JS_SetPropertyStr(ctx, controls, "play", JS_NewBool(ctx, data->ctrl_play));
-    JS_SetPropertyStr(ctx, controls, "pause", JS_NewBool(ctx, data->ctrl_pause));
-    JS_SetPropertyStr(ctx, controls, "stop", JS_NewBool(ctx, data->ctrl_stop));
-    JS_SetPropertyStr(ctx, controls, "record", JS_NewBool(ctx, data->ctrl_record));
-    JS_SetPropertyStr(ctx, controls, "next", JS_NewBool(ctx, data->ctrl_next));
-    JS_SetPropertyStr(ctx, controls, "prev", JS_NewBool(ctx, data->ctrl_prev));
-    JS_SetPropertyStr(ctx, controls, "fastForward", JS_NewBool(ctx, data->ctrl_fast_forward));
-    JS_SetPropertyStr(ctx, controls, "rewind", JS_NewBool(ctx, data->ctrl_rewind));
-    JS_SetPropertyStr(ctx, controls, "channelUp", JS_NewBool(ctx, data->ctrl_channel_up));
-    JS_SetPropertyStr(ctx, controls, "channelDown", JS_NewBool(ctx, data->ctrl_channel_down));
-
-    JS_SetPropertyStr(ctx, obj, "controls", controls);
-    return obj;
-}
-
-static JSValue BuildTimelineInfoObject(JSContext* ctx, MediaSessionData* data) {
-    if (!data->timeline_valid.load(std::memory_order_acquire)) {
-        return JS_NULL;
-    }
-
-    std::lock_guard<std::mutex> lock(data->cache_mutex);
-    JSValue obj = JS_NewObject(ctx);
-    JS_SetPropertyStr(ctx, obj, "start", JS_NewFloat64(ctx, data->timeline_start_sec));
-    JS_SetPropertyStr(ctx, obj, "end", JS_NewFloat64(ctx, data->timeline_end_sec));
-    JS_SetPropertyStr(ctx, obj, "minSeek", JS_NewFloat64(ctx, data->timeline_min_seek_sec));
-    JS_SetPropertyStr(ctx, obj, "maxSeek", JS_NewFloat64(ctx, data->timeline_max_seek_sec));
-    JS_SetPropertyStr(ctx, obj, "position", JS_NewFloat64(ctx, data->timeline_position_sec));
-    JS_SetPropertyStr(ctx, obj, "lastUpdatedTicks", JS_NewFloat64(ctx, static_cast<double>(data->timeline_last_updated_ticks)));
-    return obj;
-}
-
-// --- 注册媒体属性变更事件 ---
-static void RegisterMediaEvents(MediaSessionData* data) {
-    auto session = GetSessionSnapshot(data);
-    if (!session) return;
-    
-    // 注销旧的事件
-    if (data->token_prop_changed.value) {
-        session.MediaPropertiesChanged(data->token_prop_changed);
-        data->token_prop_changed = {};
-    }
-    if (data->token_playback_changed.value) {
-        session.PlaybackInfoChanged(data->token_playback_changed);
-        data->token_playback_changed = {};
-    }
-    if (data->token_timeline_changed.value) {
-        session.TimelinePropertiesChanged(data->token_timeline_changed);
-        data->token_timeline_changed = {};
-    }
-    
-    // 注册新的 MediaPropertiesChanged 事件
-    data->token_prop_changed = session.MediaPropertiesChanged(
-        [data](auto const&, auto const&) {
-            if (data->destroyed.load(std::memory_order_acquire)) return;
-            data->metadata_changed.store(true, std::memory_order_release);
-            RunOnWinRTThread(data, [data]() {
-                RefreshAllCaches(data);
-            });
-        }
-    );
-
-    data->token_playback_changed = session.PlaybackInfoChanged(
-        [data](auto const&, auto const&) {
-            if (data->destroyed.load(std::memory_order_acquire)) return;
-            data->metadata_changed.store(true, std::memory_order_release);
-            RunOnWinRTThread(data, [data]() {
-                RefreshAllCaches(data);
-            });
-        }
-    );
-
-    data->token_timeline_changed = session.TimelinePropertiesChanged(
-        [data](auto const&, auto const&) {
-            if (data->destroyed.load(std::memory_order_acquire)) return;
-            data->metadata_changed.store(true, std::memory_order_release);
-            RunOnWinRTThread(data, [data]() {
-                RefreshAllCaches(data);
-            });
-        }
-    );
-}
-
-// --- GC 标记（让 GC 知道 on_changed_callback 的引用） ---
-static void js_media_session_gc_mark(JSRuntime* rt, JSValueConst val, JS_MarkFunc* mark_func) {
-    auto* data = static_cast<MediaSessionData*>(JS_GetOpaque(val, js_media_session_class_id));
+static void finalize(JSRuntime* rt, JSValue obj) {
+    auto* data = static_cast<MediaSessionData*>(JS_GetOpaque(obj, JS_GetClassID(obj)));
     if (data) {
-        if (!JS_IsUndefined(data->on_changed_callback)) {
-            JS_MarkValue(rt, data->on_changed_callback, mark_func);
-        }
-    }
-}
-
-// --- Finalizer（自动清理） ---
-static void js_media_session_finalizer(JSRuntime* rt, JSValue val) {
-    auto* data = static_cast<MediaSessionData*>(JS_GetOpaque(val, js_media_session_class_id));
-    if (data) {
-        // 标记已销毁，阻止后台线程继续访问
-        data->destroyed.store(true, std::memory_order_release);
-        // 等待已投递后台任务退出，避免 delete 后悬空访问
-        WaitForBackgroundTasks(data);
-        // 释放回调（在 finalizer 中安全释放）
-        if (!JS_IsUndefined(data->on_changed_callback)) {
-            JS_FreeValueRT(rt, data->on_changed_callback);
-            data->on_changed_callback = JS_UNDEFINED;
-        }
+        JS_FreeValueRT(rt, data->callback);
         delete data;
     }
 }
 
-// --- 构造函数 ---
-static JSValue js_media_session_ctor(JSContext* ctx, JSValueConst new_target, int argc, JSValueConst* argv) {
-    JSValue proto = JS_GetPropertyStr(ctx, new_target, "prototype");
-    JSValue obj = JS_NewObjectProtoClass(ctx, proto, js_media_session_class_id);
-    JS_FreeValue(ctx, proto);
-    if (JS_IsException(obj)) return obj;
-
-    auto* data = new MediaSessionData();
-    JS_SetOpaque(obj, data);
-    
-    // 在后台线程初始化 WinRT（避免 STA 线程问题）
-    RunOnWinRTThread(data, [data]() {
-        try {
-            if (data->destroyed.load(std::memory_order_acquire)) return;
-            auto manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get();
-            if (data->destroyed.load(std::memory_order_acquire)) return;
-            {
-                std::lock_guard<std::mutex> lock(data->session_mutex);
-                data->manager = manager;
-            }
-            auto session = manager.GetCurrentSession();
-            SetSession(data, session);
-            
-            if (session) {
-                // 立即获取初始缓存
-                RefreshAllCaches(data);
-                // 注册属性变更事件，自动更新缓存
-                RegisterMediaEvents(data);
-            }
-            
-            if (data->destroyed.load(std::memory_order_acquire)) return;
-            
-            // 监听活动会话切换（如从 Spotify 切换到其他播放器）
-            data->token_session_changed = manager.CurrentSessionChanged(
-                [data](auto const&, auto const&) {
-                    if (data->destroyed.load(std::memory_order_acquire)) return;
-                    try {
-                        auto manager_snapshot = GetManagerSnapshot(data);
-                        auto newSession = manager_snapshot ? manager_snapshot.GetCurrentSession() : GlobalSystemMediaTransportControlsSession{ nullptr };
-                        // 注销旧事件
-                        auto old_session = GetSessionSnapshot(data);
-                        if (old_session && data->token_prop_changed.value) {
-                            old_session.MediaPropertiesChanged(data->token_prop_changed);
-                            data->token_prop_changed = {};
-                        }
-                        if (old_session && data->token_playback_changed.value) {
-                            old_session.PlaybackInfoChanged(data->token_playback_changed);
-                            data->token_playback_changed = {};
-                        }
-                        if (old_session && data->token_timeline_changed.value) {
-                            old_session.TimelinePropertiesChanged(data->token_timeline_changed);
-                            data->token_timeline_changed = {};
-                        }
-
-                        SetSession(data, newSession);
-                        if (newSession) {
-                            RefreshAllCaches(data);
-                            RegisterMediaEvents(data);
-                        } else {
-                            data->cache_valid.store(false, std::memory_order_release);
-                            data->playback_valid.store(false, std::memory_order_release);
-                            data->timeline_valid.store(false, std::memory_order_release);
-                        }
-                        data->metadata_changed.store(true, std::memory_order_release);
-                    } catch (...) {}
-                }
-            );
-            
-            data->session_ready.store(true, std::memory_order_release);
-        } catch (...) {
-            // 初始化失败
-        }
-    });
-    
-    return obj;
-}
-
-// --- 获取元数据（独立 getter 函数） ---
-static JSValue js_media_session_get_title(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-    auto* data = static_cast<MediaSessionData*>(JS_GetOpaque2(ctx, this_val, js_media_session_class_id));
-    if (!data || !data->cache_valid.load(std::memory_order_acquire)) {
-        return JS_NewString(ctx, "");
-    }
-    std::lock_guard<std::mutex> lock(data->cache_mutex);
-    return JS_NewString(ctx, data->cached_title.c_str());
-}
-
-static JSValue js_media_session_get_artist(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-    auto* data = static_cast<MediaSessionData*>(JS_GetOpaque2(ctx, this_val, js_media_session_class_id));
-    if (!data || !data->cache_valid.load(std::memory_order_acquire)) {
-        return JS_NewString(ctx, "");
-    }
-    std::lock_guard<std::mutex> lock(data->cache_mutex);
-    return JS_NewString(ctx, data->cached_artist.c_str());
-}
-
-static JSValue js_media_session_get_album(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-    auto* data = static_cast<MediaSessionData*>(JS_GetOpaque2(ctx, this_val, js_media_session_class_id));
-    if (!data || !data->cache_valid.load(std::memory_order_acquire)) {
-        return JS_NewString(ctx, "");
-    }
-    std::lock_guard<std::mutex> lock(data->cache_mutex);
-    return JS_NewString(ctx, data->cached_album.c_str());
-}
-
-// --- 获取完整元数据 ---
-static JSValue js_media_session_get_metadata(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-    auto* data = static_cast<MediaSessionData*>(JS_GetOpaque2(ctx, this_val, js_media_session_class_id));
-    if (!data || !data->cache_valid.load(std::memory_order_acquire)) {
-        return JS_NULL;
-    }
-    
-    std::lock_guard<std::mutex> lock(data->cache_mutex);
-    JSValue obj = JS_NewObject(ctx);
-    JS_SetPropertyStr(ctx, obj, "title", JS_NewString(ctx, data->cached_title.c_str()));
-    JS_SetPropertyStr(ctx, obj, "subtitle", JS_NewString(ctx, data->cached_subtitle.c_str()));
-    JS_SetPropertyStr(ctx, obj, "artist", JS_NewString(ctx, data->cached_artist.c_str()));
-    JS_SetPropertyStr(ctx, obj, "album", JS_NewString(ctx, data->cached_album.c_str()));
-    JS_SetPropertyStr(ctx, obj, "albumTitle", JS_NewString(ctx, data->cached_album.c_str()));
-    JS_SetPropertyStr(ctx, obj, "albumArtist", JS_NewString(ctx, data->cached_album_artist.c_str()));
-    JS_SetPropertyStr(ctx, obj, "trackNumber", JS_NewInt32(ctx, data->cached_track_number));
-    JS_SetPropertyStr(ctx, obj, "albumTrackCount", JS_NewInt32(ctx, data->cached_album_track_count));
-
-    JS_SetPropertyStr(ctx, obj, "hasThumbnail", JS_NewBool(ctx, data->cached_has_thumbnail));
-
-    JSValue genres = JS_NewArray(ctx);
-    uint32_t index = 0;
-    for (auto const& genre : data->cached_genres) {
-        JS_SetPropertyUint32(ctx, genres, index++, JS_NewString(ctx, genre.c_str()));
-    }
-    JS_SetPropertyStr(ctx, obj, "genres", genres);
-    return obj;
-}
-
-static JSValue js_media_session_get_playback_info(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-    auto* data = static_cast<MediaSessionData*>(JS_GetOpaque2(ctx, this_val, js_media_session_class_id));
-    if (!data) return JS_EXCEPTION;
-    return BuildPlaybackInfoObject(ctx, data);
-}
-
-static JSValue js_media_session_get_timeline_info(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-    auto* data = static_cast<MediaSessionData*>(JS_GetOpaque2(ctx, this_val, js_media_session_class_id));
-    if (!data) return JS_EXCEPTION;
-    return BuildTimelineInfoObject(ctx, data);
-}
-
-static JSValue js_media_session_get_session_info(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-    auto* data = static_cast<MediaSessionData*>(JS_GetOpaque2(ctx, this_val, js_media_session_class_id));
-    if (!data) return JS_EXCEPTION;
-
-    auto session = GetSessionSnapshot(data);
-    JSValue obj = JS_NewObject(ctx);
-    JS_SetPropertyStr(ctx, obj, "ready", JS_NewBool(ctx, data->session_ready.load(std::memory_order_acquire)));
-    JS_SetPropertyStr(ctx, obj, "hasSession", JS_NewBool(ctx, !!session));
-    std::string source;
-    {
-        std::lock_guard<std::mutex> lock(data->cache_mutex);
-        source = data->cached_source_app_id;
-    }
-    JS_SetPropertyStr(ctx, obj, "sourceAppUserModelId", JS_NewString(ctx, source.c_str()));
-    return obj;
-}
-
-static JSValue js_media_session_get_all_sessions(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-    auto* data = static_cast<MediaSessionData*>(JS_GetOpaque2(ctx, this_val, js_media_session_class_id));
-    if (!data) return JS_EXCEPTION;
-
-    auto manager = GetManagerSnapshot(data);
-    if (!manager) return JS_NULL;
-
-    JSValue arr = JS_NewArray(ctx);
-    try {
-        auto list = manager.GetSessions();
-        auto current = manager.GetCurrentSession();
-        uint32_t index = 0;
-        for (auto const& session : list) {
-            JSValue item = JS_NewObject(ctx);
-            auto source = winrt::to_string(session.SourceAppUserModelId());
-            JS_SetPropertyStr(ctx, item, "sourceAppUserModelId", JS_NewString(ctx, source.c_str()));
-            JS_SetPropertyStr(ctx, item, "isCurrent", JS_NewBool(ctx, current && (session == current)));
-            JS_SetPropertyUint32(ctx, arr, index++, item);
-        }
-    } catch (...) {
-    }
-    return arr;
-}
-
-static JSValue js_media_session_get_all_sessions_detailed(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-    auto* data = static_cast<MediaSessionData*>(JS_GetOpaque2(ctx, this_val, js_media_session_class_id));
-    if (!data) return JS_EXCEPTION;
-
-    auto manager = GetManagerSnapshot(data);
-    if (!manager) return JS_NULL;
-
-    JSValue arr = JS_NewArray(ctx);
-    try {
-        auto list = manager.GetSessions();
-        auto current = manager.GetCurrentSession();
-        uint32_t index = 0;
-        for (auto const& session : list) {
-            auto item = BuildSessionDetailObject(ctx, session, index, current && (session == current));
-            JS_SetPropertyUint32(ctx, arr, index, item);
-            ++index;
-        }
-    } catch (...) {
-    }
-
-    return arr;
-}
-
-static JSValue js_media_session_get_session_detail(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-    auto* data = static_cast<MediaSessionData*>(JS_GetOpaque2(ctx, this_val, js_media_session_class_id));
-    if (!data) return JS_EXCEPTION;
-    if (argc < 1) {
-        return JS_ThrowTypeError(ctx, "sessionId(number) or sourceAppUserModelId(string) is required");
-    }
-
-    auto manager = GetManagerSnapshot(data);
-    if (!manager) return JS_NULL;
-
-    GlobalSystemMediaTransportControlsSession target{ nullptr };
-    if (!ResolveTargetSession(ctx, data, argv[0], target) || !target) {
-        return JS_NULL;
-    }
-
-    uint32_t session_id = 0;
-    try {
-        auto list = manager.GetSessions();
-        auto size = list.Size();
-        for (uint32_t i = 0; i < size; ++i) {
-            if (list.GetAt(i) == target) {
-                session_id = i;
-                break;
-            }
-        }
-        auto current = manager.GetCurrentSession();
-        return BuildSessionDetailObject(ctx, target, session_id, current && (target == current));
-    } catch (...) {
-        return JS_NULL;
-    }
-}
-
-static JSValue js_media_session_get_source_app(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-    auto* data = static_cast<MediaSessionData*>(JS_GetOpaque2(ctx, this_val, js_media_session_class_id));
-    if (!data) return JS_EXCEPTION;
-
-    std::lock_guard<std::mutex> lock(data->cache_mutex);
-    return JS_NewString(ctx, data->cached_source_app_id.c_str());
-}
-
-static JSValue js_media_session_get_ready(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-    auto* data = static_cast<MediaSessionData*>(JS_GetOpaque2(ctx, this_val, js_media_session_class_id));
-    if (!data) return JS_EXCEPTION;
-    return JS_NewBool(ctx, data->session_ready.load(std::memory_order_acquire));
-}
-
-static JSValue js_media_session_get_has_session(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-    auto* data = static_cast<MediaSessionData*>(JS_GetOpaque2(ctx, this_val, js_media_session_class_id));
-    if (!data) return JS_EXCEPTION;
-    return JS_NewBool(ctx, !!GetSessionSnapshot(data));
-}
-
-static JSValue js_media_session_control_common(JSContext* ctx, JSValueConst this_val, std::function<void(GlobalSystemMediaTransportControlsSession const&)> call) {
-    auto* data = static_cast<MediaSessionData*>(JS_GetOpaque2(ctx, this_val, js_media_session_class_id));
-    if (!data) return JS_EXCEPTION;
-    auto session = GetSessionSnapshot(data);
-    if (!session) return JS_FALSE;
-
-    if (!RunOnWinRTThread(data, [session, call = std::move(call)]() mutable {
-        call(session);
-    })) {
-        return JS_FALSE;
-    }
-    return JS_TRUE;
-}
-
-// --- 媒体控制 ---
-static JSValue js_media_session_play(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-    return js_media_session_control_common(ctx, this_val, [](auto const& session) {
-        try { session.TryPlayAsync().get(); } catch (...) {}
-    });
-}
-
-static JSValue js_media_session_pause(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-    return js_media_session_control_common(ctx, this_val, [](auto const& session) {
-        try { session.TryPauseAsync().get(); } catch (...) {}
-    });
-}
-
-static JSValue js_media_session_stop(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-    return js_media_session_control_common(ctx, this_val, [](auto const& session) {
-        try { session.TryStopAsync().get(); } catch (...) {}
-    });
-}
-
-static JSValue js_media_session_next(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-    return js_media_session_control_common(ctx, this_val, [](auto const& session) {
-        try { session.TrySkipNextAsync().get(); } catch (...) {}
-    });
-}
-
-static JSValue js_media_session_prev(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-    return js_media_session_control_common(ctx, this_val, [](auto const& session) {
-        try { session.TrySkipPreviousAsync().get(); } catch (...) {}
-    });
-}
-
-static JSValue js_media_session_toggle_play_pause(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-    return js_media_session_control_common(ctx, this_val, [](auto const& session) {
-        try { session.TryTogglePlayPauseAsync().get(); } catch (...) {}
-    });
-}
-
-static JSValue js_media_session_fast_forward(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-    return js_media_session_control_common(ctx, this_val, [](auto const& session) {
-        try { session.TryFastForwardAsync().get(); } catch (...) {}
-    });
-}
-
-static JSValue js_media_session_rewind(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-    return js_media_session_control_common(ctx, this_val, [](auto const& session) {
-        try { session.TryRewindAsync().get(); } catch (...) {}
-    });
-}
-
-static JSValue js_media_session_channel_up(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-    return js_media_session_control_common(ctx, this_val, [](auto const& session) {
-        try { session.TryChangeChannelUpAsync().get(); } catch (...) {}
-    });
-}
-
-static JSValue js_media_session_channel_down(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-    return js_media_session_control_common(ctx, this_val, [](auto const& session) {
-        try { session.TryChangeChannelDownAsync().get(); } catch (...) {}
-    });
-}
-
-static JSValue js_media_session_set_shuffle(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-    if (argc < 1) {
-        return JS_ThrowTypeError(ctx, "shuffle enabled(bool) is required");
-    }
-
-    int enabled = JS_ToBool(ctx, argv[0]);
-    return js_media_session_control_common(ctx, this_val, [enabled](auto const& session) {
-        try { session.TryChangeShuffleActiveAsync(enabled != 0).get(); } catch (...) {}
-    });
-}
-
-static JSValue js_media_session_set_repeat_mode(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-    if (argc < 1) {
-        return JS_ThrowTypeError(ctx, "repeat mode is required (None|Track|List)");
-    }
-
-    const char* mode_cstr = JS_ToCString(ctx, argv[0]);
-    if (!mode_cstr) return JS_EXCEPTION;
-    std::string mode_text(mode_cstr);
-    JS_FreeCString(ctx, mode_cstr);
-
-    MediaPlaybackAutoRepeatMode mode;
-    if (!ParseRepeatMode(mode_text, mode)) {
-        return JS_ThrowRangeError(ctx, "Invalid repeat mode, expected None|Track|List");
-    }
-
-    return js_media_session_control_common(ctx, this_val, [mode](auto const& session) {
-        try { session.TryChangeAutoRepeatModeAsync(mode).get(); } catch (...) {}
-    });
-}
-
-static JSValue js_media_session_set_playback_rate(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-    if (argc < 1) {
-        return JS_ThrowTypeError(ctx, "playback rate(number) is required");
-    }
-
-    double rate = 0.0;
-    if (JS_ToFloat64(ctx, &rate, argv[0]) != 0) {
-        return JS_EXCEPTION;
-    }
-    if (rate <= 0.0) {
-        return JS_ThrowRangeError(ctx, "playback rate must be greater than 0");
-    }
-
-    return js_media_session_control_common(ctx, this_val, [rate](auto const& session) {
-        try { session.TryChangePlaybackRateAsync(rate).get(); } catch (...) {}
-    });
-}
-
-static JSValue js_media_session_seek(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-    if (argc < 1) {
-        return JS_ThrowTypeError(ctx, "positionSeconds(number) is required");
-    }
-
-    double seconds = 0.0;
-    if (JS_ToFloat64(ctx, &seconds, argv[0]) != 0) {
-        return JS_EXCEPTION;
-    }
-
-    auto target = SecondsToTimeSpan(seconds);
-    return js_media_session_control_common(ctx, this_val, [target](auto const& session) {
-        try { session.TryChangePlaybackPositionAsync(target.count()).get(); } catch (...) {}
-    });
-}
-
-static JSValue js_media_session_play_session(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-    return js_media_session_control_target_common(ctx, this_val, argc, argv, [](auto const& session) {
-        try { session.TryPlayAsync().get(); } catch (...) {}
-    });
-}
-
-static JSValue js_media_session_pause_session(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-    return js_media_session_control_target_common(ctx, this_val, argc, argv, [](auto const& session) {
-        try { session.TryPauseAsync().get(); } catch (...) {}
-    });
-}
-
-static JSValue js_media_session_stop_session(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-    return js_media_session_control_target_common(ctx, this_val, argc, argv, [](auto const& session) {
-        try { session.TryStopAsync().get(); } catch (...) {}
-    });
-}
-
-static JSValue js_media_session_next_session(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-    return js_media_session_control_target_common(ctx, this_val, argc, argv, [](auto const& session) {
-        try { session.TrySkipNextAsync().get(); } catch (...) {}
-    });
-}
-
-static JSValue js_media_session_prev_session(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-    return js_media_session_control_target_common(ctx, this_val, argc, argv, [](auto const& session) {
-        try { session.TrySkipPreviousAsync().get(); } catch (...) {}
-    });
-}
-
-static JSValue js_media_session_toggle_play_pause_session(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-    return js_media_session_control_target_common(ctx, this_val, argc, argv, [](auto const& session) {
-        try { session.TryTogglePlayPauseAsync().get(); } catch (...) {}
-    });
-}
-
-static JSValue js_media_session_seek_session(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-    if (argc < 2) {
-        return JS_ThrowTypeError(ctx, "seekSession requires (sessionIdOrSource, positionSeconds)");
-    }
-
-    double seconds = 0.0;
-    if (JS_ToFloat64(ctx, &seconds, argv[1]) != 0) {
-        return JS_EXCEPTION;
-    }
-    auto target = SecondsToTimeSpan(seconds);
-
-    return js_media_session_control_target_common(ctx, this_val, argc, argv, [target](auto const& session) {
-        try { session.TryChangePlaybackPositionAsync(target.count()).get(); } catch (...) {}
-    });
-}
-
-static JSValue js_media_session_set_playback_rate_session(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-    if (argc < 2) {
-        return JS_ThrowTypeError(ctx, "setPlaybackRateSession requires (sessionIdOrSource, rate)");
-    }
-
-    double rate = 0.0;
-    if (JS_ToFloat64(ctx, &rate, argv[1]) != 0) {
-        return JS_EXCEPTION;
-    }
-    if (rate <= 0.0) {
-        return JS_ThrowRangeError(ctx, "playback rate must be greater than 0");
-    }
-
-    return js_media_session_control_target_common(ctx, this_val, argc, argv, [rate](auto const& session) {
-        try { session.TryChangePlaybackRateAsync(rate).get(); } catch (...) {}
-    });
-}
-
-static JSValue js_media_session_set_shuffle_session(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-    if (argc < 2) {
-        return JS_ThrowTypeError(ctx, "setShuffleSession requires (sessionIdOrSource, enabled)");
-    }
-    int enabled = JS_ToBool(ctx, argv[1]);
-    return js_media_session_control_target_common(ctx, this_val, argc, argv, [enabled](auto const& session) {
-        try { session.TryChangeShuffleActiveAsync(enabled != 0).get(); } catch (...) {}
-    });
-}
-
-static JSValue js_media_session_set_repeat_mode_session(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-    if (argc < 2) {
-        return JS_ThrowTypeError(ctx, "setRepeatModeSession requires (sessionIdOrSource, mode)");
-    }
-
-    const char* mode_cstr = JS_ToCString(ctx, argv[1]);
-    if (!mode_cstr) return JS_EXCEPTION;
-    std::string mode_text(mode_cstr);
-    JS_FreeCString(ctx, mode_cstr);
-
-    MediaPlaybackAutoRepeatMode mode;
-    if (!ParseRepeatMode(mode_text, mode)) {
-        return JS_ThrowRangeError(ctx, "Invalid repeat mode, expected None|Track|List");
-    }
-
-    return js_media_session_control_target_common(ctx, this_val, argc, argv, [mode](auto const& session) {
-        try { session.TryChangeAutoRepeatModeAsync(mode).get(); } catch (...) {}
-    });
-}
-
-// --- 事件监听（仅设置 JS 回调，事件已在构造函数中注册） ---
-static JSValue js_media_session_on_changed(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-    auto* data = static_cast<MediaSessionData*>(JS_GetOpaque2(ctx, this_val, js_media_session_class_id));
-    if (!data) return JS_EXCEPTION;
-    
-    if (argc < 1 || !JS_IsFunction(ctx, argv[0])) {
-        return JS_ThrowTypeError(ctx, "Callback must be a function");
-    }
-    
-    // 释放旧回调
-    if (!JS_IsUndefined(data->on_changed_callback)) {
-        JS_FreeValue(ctx, data->on_changed_callback);
-    }
-    data->on_changed_callback = JS_DupValue(ctx, argv[0]);
-    
-    return JS_UNDEFINED;
-}
-
-// --- 手动刷新元数据 ---
-static JSValue js_media_session_refresh(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-    auto* data = static_cast<MediaSessionData*>(JS_GetOpaque2(ctx, this_val, js_media_session_class_id));
-    if (!data) return JS_EXCEPTION;
-    
-    if (data->session_ready.load(std::memory_order_acquire) && GetSessionSnapshot(data)) {
-        if (!RunOnWinRTThread(data, [data]() {
-            RefreshAllCaches(data);
-        })) {
-            return JS_FALSE;
-        }
-        return JS_TRUE;
-    }
-    return JS_FALSE;
-}
-
-// --- 轮询事件 ---
-static JSValue js_media_session_poll(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-    auto* data = static_cast<MediaSessionData*>(JS_GetOpaque2(ctx, this_val, js_media_session_class_id));
-    if (!data) return JS_EXCEPTION;
-    
-    if (data->metadata_changed.exchange(false, std::memory_order_acq_rel)) {
-        if (!JS_IsUndefined(data->on_changed_callback)) {
-            JSValue ret = JS_Call(ctx, data->on_changed_callback, this_val, 0, nullptr);
-            JS_FreeValue(ctx, ret);
-        }
-    }
-    return JS_UNDEFINED;
-}
-
-// --- 模块初始化 ---
-static int js_media_module_init(JSContext* ctx, JSModuleDef* m) {
+struct Method {
+    const char* name;
+    int arity;
+    JSCFunctionMagic* fn;
+};
+
+static constexpr Method getters[] = {
+    { "title", 0, invoke<metadata_field<&Metadata::title>> },
+    { "artist", 0, invoke<metadata_field<&Metadata::artist>> },
+    { "album", 0, invoke<metadata_field<&Metadata::album>> },
+    { "sourceAppUserModelId", 0, invoke<source_app> },
+    { "ready", 0, invoke<get_ready> },
+    { "hasSession", 0, invoke<has_session> },
+};
+
+static constexpr Method methods[] = {
+    { "getMetadata", 0, invoke<get_metadata> },
+    { "getPlaybackInfo", 0, invoke<get_playback> },
+    { "getTimelineInfo", 0, invoke<get_timeline> },
+    { "getSessionInfo", 0, invoke<get_session_info> },
+    { "getAllSessions", 0, invoke<list_sessions<false>> },
+    { "getAllSessionsDetailed", 0, invoke<list_sessions<true>> },
+    { "getSessionDetail", 1, invoke<session_detail> },
+    { "play", 0, invoke<control<Action::Play>> },
+    { "pause", 0, invoke<control<Action::Pause>> },
+    { "stop", 0, invoke<control<Action::Stop>> },
+    { "next", 0, invoke<control<Action::Next>> },
+    { "prev", 0, invoke<control<Action::Prev>> },
+    { "togglePlayPause", 0, invoke<control<Action::Toggle>> },
+    { "fastForward", 0, invoke<control<Action::FastForward>> },
+    { "rewind", 0, invoke<control<Action::Rewind>> },
+    { "channelUp", 0, invoke<control<Action::ChannelUp>> },
+    { "channelDown", 0, invoke<control<Action::ChannelDown>> },
+    { "seek", 1, invoke<control<Action::Seek>> },
+    { "setPlaybackRate", 1, invoke<control<Action::Rate>> },
+    { "setShuffle", 1, invoke<control<Action::Shuffle>> },
+    { "setRepeatMode", 1, invoke<control<Action::Repeat>> },
+    { "playSession", 1, invoke<control<Action::Play, true>> },
+    { "pauseSession", 1, invoke<control<Action::Pause, true>> },
+    { "stopSession", 1, invoke<control<Action::Stop, true>> },
+    { "nextSession", 1, invoke<control<Action::Next, true>> },
+    { "prevSession", 1, invoke<control<Action::Prev, true>> },
+    { "togglePlayPauseSession", 1, invoke<control<Action::Toggle, true>> },
+    { "seekSession", 2, invoke<control<Action::Seek, true>> },
+    { "setPlaybackRateSession", 2, invoke<control<Action::Rate, true>> },
+    { "setShuffleSession", 2, invoke<control<Action::Shuffle, true>> },
+    { "setRepeatModeSession", 2, invoke<control<Action::Repeat, true>> },
+    { "onChanged", 1, invoke<on_changed> },
+    { "refresh", 0, invoke<refresh> },
+    { "poll", 0, invoke<poll> },
+};
+
+static int init(JSContext* ctx, JSModuleDef* m) try {
     JSRuntime* rt = JS_GetRuntime(ctx);
-    
-    // 注册类
-    JS_NewClassID(rt, &js_media_session_class_id);
-    JSClassDef class_def = { "MediaSession", js_media_session_finalizer, js_media_session_gc_mark };
-    JS_NewClass(rt, js_media_session_class_id, &class_def);
-
-    // 创建原型对象
-    JSValue proto = JS_NewObject(ctx);
-    
-    // 手动添加属性和方法
-    JSAtom atom_title = JS_NewAtom(ctx, "title");
-    JS_DefinePropertyGetSet(ctx, proto, atom_title,
-        JS_NewCFunction(ctx, js_media_session_get_title, "get_title", 0),
-        JS_UNDEFINED, JS_PROP_CONFIGURABLE);
-    JS_FreeAtom(ctx, atom_title);
-    
-    JSAtom atom_artist = JS_NewAtom(ctx, "artist");
-    JS_DefinePropertyGetSet(ctx, proto, atom_artist,
-        JS_NewCFunction(ctx, js_media_session_get_artist, "get_artist", 0),
-        JS_UNDEFINED, JS_PROP_CONFIGURABLE);
-    JS_FreeAtom(ctx, atom_artist);
-    
-    JSAtom atom_album = JS_NewAtom(ctx, "album");
-    JS_DefinePropertyGetSet(ctx, proto, atom_album,
-        JS_NewCFunction(ctx, js_media_session_get_album, "get_album", 0),
-        JS_UNDEFINED, JS_PROP_CONFIGURABLE);
-    JS_FreeAtom(ctx, atom_album);
-
-    JSAtom atom_source_app = JS_NewAtom(ctx, "sourceAppUserModelId");
-    JS_DefinePropertyGetSet(ctx, proto, atom_source_app,
-        JS_NewCFunction(ctx, js_media_session_get_source_app, "get_sourceAppUserModelId", 0),
-        JS_UNDEFINED, JS_PROP_CONFIGURABLE);
-    JS_FreeAtom(ctx, atom_source_app);
-
-    JSAtom atom_ready = JS_NewAtom(ctx, "ready");
-    JS_DefinePropertyGetSet(ctx, proto, atom_ready,
-        JS_NewCFunction(ctx, js_media_session_get_ready, "get_ready", 0),
-        JS_UNDEFINED, JS_PROP_CONFIGURABLE);
-    JS_FreeAtom(ctx, atom_ready);
-
-    JSAtom atom_has_session = JS_NewAtom(ctx, "hasSession");
-    JS_DefinePropertyGetSet(ctx, proto, atom_has_session,
-        JS_NewCFunction(ctx, js_media_session_get_has_session, "get_hasSession", 0),
-        JS_UNDEFINED, JS_PROP_CONFIGURABLE);
-    JS_FreeAtom(ctx, atom_has_session);
-    
-    JS_SetPropertyStr(ctx, proto, "getMetadata", JS_NewCFunction(ctx, js_media_session_get_metadata, "getMetadata", 0));
-    JS_SetPropertyStr(ctx, proto, "getPlaybackInfo", JS_NewCFunction(ctx, js_media_session_get_playback_info, "getPlaybackInfo", 0));
-    JS_SetPropertyStr(ctx, proto, "getTimelineInfo", JS_NewCFunction(ctx, js_media_session_get_timeline_info, "getTimelineInfo", 0));
-    JS_SetPropertyStr(ctx, proto, "getSessionInfo", JS_NewCFunction(ctx, js_media_session_get_session_info, "getSessionInfo", 0));
-    JS_SetPropertyStr(ctx, proto, "getAllSessions", JS_NewCFunction(ctx, js_media_session_get_all_sessions, "getAllSessions", 0));
-    JS_SetPropertyStr(ctx, proto, "getAllSessionsDetailed", JS_NewCFunction(ctx, js_media_session_get_all_sessions_detailed, "getAllSessionsDetailed", 0));
-    JS_SetPropertyStr(ctx, proto, "getSessionDetail", JS_NewCFunction(ctx, js_media_session_get_session_detail, "getSessionDetail", 1));
-
-    JS_SetPropertyStr(ctx, proto, "play", JS_NewCFunction(ctx, js_media_session_play, "play", 0));
-    JS_SetPropertyStr(ctx, proto, "pause", JS_NewCFunction(ctx, js_media_session_pause, "pause", 0));
-    JS_SetPropertyStr(ctx, proto, "stop", JS_NewCFunction(ctx, js_media_session_stop, "stop", 0));
-    JS_SetPropertyStr(ctx, proto, "next", JS_NewCFunction(ctx, js_media_session_next, "next", 0));
-    JS_SetPropertyStr(ctx, proto, "prev", JS_NewCFunction(ctx, js_media_session_prev, "prev", 0));
-    JS_SetPropertyStr(ctx, proto, "togglePlayPause", JS_NewCFunction(ctx, js_media_session_toggle_play_pause, "togglePlayPause", 0));
-    JS_SetPropertyStr(ctx, proto, "fastForward", JS_NewCFunction(ctx, js_media_session_fast_forward, "fastForward", 0));
-    JS_SetPropertyStr(ctx, proto, "rewind", JS_NewCFunction(ctx, js_media_session_rewind, "rewind", 0));
-    JS_SetPropertyStr(ctx, proto, "channelUp", JS_NewCFunction(ctx, js_media_session_channel_up, "channelUp", 0));
-    JS_SetPropertyStr(ctx, proto, "channelDown", JS_NewCFunction(ctx, js_media_session_channel_down, "channelDown", 0));
-    JS_SetPropertyStr(ctx, proto, "seek", JS_NewCFunction(ctx, js_media_session_seek, "seek", 1));
-    JS_SetPropertyStr(ctx, proto, "setPlaybackRate", JS_NewCFunction(ctx, js_media_session_set_playback_rate, "setPlaybackRate", 1));
-    JS_SetPropertyStr(ctx, proto, "setShuffle", JS_NewCFunction(ctx, js_media_session_set_shuffle, "setShuffle", 1));
-    JS_SetPropertyStr(ctx, proto, "setRepeatMode", JS_NewCFunction(ctx, js_media_session_set_repeat_mode, "setRepeatMode", 1));
-
-    JS_SetPropertyStr(ctx, proto, "playSession", JS_NewCFunction(ctx, js_media_session_play_session, "playSession", 1));
-    JS_SetPropertyStr(ctx, proto, "pauseSession", JS_NewCFunction(ctx, js_media_session_pause_session, "pauseSession", 1));
-    JS_SetPropertyStr(ctx, proto, "stopSession", JS_NewCFunction(ctx, js_media_session_stop_session, "stopSession", 1));
-    JS_SetPropertyStr(ctx, proto, "nextSession", JS_NewCFunction(ctx, js_media_session_next_session, "nextSession", 1));
-    JS_SetPropertyStr(ctx, proto, "prevSession", JS_NewCFunction(ctx, js_media_session_prev_session, "prevSession", 1));
-    JS_SetPropertyStr(ctx, proto, "togglePlayPauseSession", JS_NewCFunction(ctx, js_media_session_toggle_play_pause_session, "togglePlayPauseSession", 1));
-    JS_SetPropertyStr(ctx, proto, "seekSession", JS_NewCFunction(ctx, js_media_session_seek_session, "seekSession", 2));
-    JS_SetPropertyStr(ctx, proto, "setPlaybackRateSession", JS_NewCFunction(ctx, js_media_session_set_playback_rate_session, "setPlaybackRateSession", 2));
-    JS_SetPropertyStr(ctx, proto, "setShuffleSession", JS_NewCFunction(ctx, js_media_session_set_shuffle_session, "setShuffleSession", 2));
-    JS_SetPropertyStr(ctx, proto, "setRepeatModeSession", JS_NewCFunction(ctx, js_media_session_set_repeat_mode_session, "setRepeatModeSession", 2));
-
-    JS_SetPropertyStr(ctx, proto, "onChanged", JS_NewCFunction(ctx, js_media_session_on_changed, "onChanged", 1));
-    JS_SetPropertyStr(ctx, proto, "refresh", JS_NewCFunction(ctx, js_media_session_refresh, "refresh", 0));
-    JS_SetPropertyStr(ctx, proto, "poll", JS_NewCFunction(ctx, js_media_session_poll, "poll", 0));
-    
-    // 设置类的原型
-    JS_SetClassProto(ctx, js_media_session_class_id, proto);
-    
-    // 创建构造函数并设置原型关系
-    JSValue ctor = JS_NewCFunction2(ctx, js_media_session_ctor, "MediaSession", 0, JS_CFUNC_constructor, 0);
-    JS_SetConstructor(ctx, ctor, proto);
-    
-    // 导出类
-    JS_SetModuleExport(ctx, m, "MediaSession", ctor);
-    return 0;
+    JSClassID id = 0;
+    JS_NewClassID(rt, &id);
+    JSClassDef definition{ "MediaSession", finalize, mark, nullptr, nullptr };
+    if (JS_NewClass(rt, id, &definition) < 0) {
+        JS_ThrowInternalError(ctx, "Cannot register MediaSession");
+        return -1;
+    }
+    Value proto(ctx, JS_NewObject(ctx));
+    for (const auto& getter : getters) {
+        Value fn(ctx, JS_NewCFunctionMagic(ctx, getter.fn, getter.name, 0, JS_CFUNC_generic_magic, id));
+        JSAtom atom = JS_NewAtom(ctx, getter.name);
+        if (atom == JS_ATOM_NULL) return -1;
+        int status = JS_DefinePropertyGetSet(ctx, proto.get(), atom, fn.release(), JS_UNDEFINED, JS_PROP_CONFIGURABLE);
+        JS_FreeAtom(ctx, atom);
+        if (status < 0) return -1;
+    }
+    for (const auto& method : methods) {
+        Value fn(ctx, JS_NewCFunctionMagic(ctx, method.fn, method.name, method.arity, JS_CFUNC_generic_magic, id));
+        if (JS_DefinePropertyValueStr(ctx, proto.get(), method.name, fn.release(),
+                JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE) < 0) return -1;
+    }
+    Value ctor(ctx, JS_NewCFunctionMagic(ctx, construct, "MediaSession", 0, JS_CFUNC_constructor_magic, id));
+    if (JS_SetConstructor(ctx, ctor.get(), proto.get()) < 0) return -1;
+    JS_SetClassProto(ctx, id, proto.release());
+    return JS_SetModuleExport(ctx, m, "MediaSession", ctor.release());
+} catch (const JsException&) {
+    return -1;
 }
 
-extern "C" __declspec(dllexport) JSModuleDef* js_init_module(JSContext* ctx, const char* module_name) {
-    JSModuleDef* m = JS_NewCModule(ctx, module_name, js_media_module_init);
-    if (!m) return NULL;
-    JS_AddModuleExport(ctx, m, "MediaSession");
+static JSModuleDef* create_module(JSContext* ctx, const char* name) {
+    JSModuleDef* m = JS_NewCModule(ctx, name, init);
+    if (!m || JS_AddModuleExport(ctx, m, "MediaSession") < 0) return nullptr;
     return m;
 }
+} // namespace
 
-// 供静态链接（WinRTMCPlugin 等内嵌场景）使用：
-// 不带 dllexport，模块名固定为 "winrtmc"。
+#ifndef QUICKSHIORI_EMBEDDED_WINRTMC
+extern "C" __declspec(dllexport) JSModuleDef* js_init_module(JSContext* ctx, const char* name) {
+    return create_module(ctx, name);
+}
+#endif
+
 extern "C" JSModuleDef* js_init_module_winrtmc(JSContext* ctx) {
-    return js_init_module(ctx, "winrtmc");
+    return create_module(ctx, "winrtmc");
 }

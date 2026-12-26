@@ -27,8 +27,9 @@ declare module 'ukafmo' {
     /**
      * Read and parse the FMO (File Mapping Object) shared memory.
      *
-     * Tries SakuraUnicodeFMO (UTF-8) first, then SakuraFMO (CP_ACP → UTF-8).
-     * Acquires the corresponding mutex for exclusive read.
+     * Tries SakuraUnicode (UTF-8) first, then Sakura (CP_ACP → UTF-8).
+     * Acquires the corresponding FMO mutex if present. Invalid or busy
+     * mappings are skipped. Only data before the terminating NUL is read.
      *
      * @returns An array of {@link FmoEntry} objects. Returns an empty array
      *          if no baseware is running or FMO data cannot be read.
@@ -38,8 +39,9 @@ declare module 'ukafmo' {
     /**
      * Read the raw FMO shared memory as a UTF-8 string.
      *
-     * Tries SakuraUnicodeFMO (UTF-8) first, then SakuraFMO (CP_ACP → UTF-8).
-     * Acquires the corresponding mutex for exclusive read.
+     * Tries SakuraUnicode (UTF-8) first, then Sakura (CP_ACP → UTF-8).
+     * Acquires the corresponding FMO mutex if present. Invalid or busy
+     * mappings are skipped. Only data before the terminating NUL is read.
      *
      * @returns Raw FMO content as a UTF-8 string, or `null` if not available.
      */

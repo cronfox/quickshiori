@@ -1,0 +1,7 @@
+{
+    global:
+        load; loadu; request; unload;
+        multi_load; multi_loadu; multi_request; multi_unload;
+        quickshiori_saori_load; quickshiori_saori_request; quickshiori_saori_unload;
+    local: *;
+};

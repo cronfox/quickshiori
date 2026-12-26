@@ -46,15 +46,12 @@ declare const __shiori_dir: string;
  * Called by the runtime immediately after `index.js` finishes loading.
  * Receives the ghost directory path (same as `__shiori_dir`).
  *
- * Define this function in the top-level scope of `index.js` (or assign it to
- * `globalThis`) to run initialisation logic.
- *
- * > **Note:** The return value is ignored. Async functions are not supported
- * > here — the runtime does not await the result.
+ * Optional: assign this hook to `globalThis` in `index.js`.
+ * Returning false, throwing, or returning a Promise rejects the load.
  *
  * @param dir - Absolute path to the ghost's SHIORI directory.
  */
-declare function __shiori_load(dir: string): void;
+declare function __shiori_load(dir: string): boolean | void;
 
 /**
  * Called by the runtime for every SHIORI/3.0 request from the base ware.
@@ -64,12 +61,11 @@ declare function __shiori_load(dir: string): void;
  * headers + optional body).  Returning `undefined` / `null` causes the runtime
  * to return a null response to the base ware.
  *
- * > **Note:** The runtime calls this function synchronously and immediately
- * > converts the return value to a string via `.toString()`.  Do **not** return
- * > a Promise — it will be serialised as `"[object Promise]"` and sent to the
- * > base ware verbatim.
+ * Required: assign the function to `globalThis`. The runtime returns a
+ * protocol error (500) for a thrown exception, Promise or non-string value
+ * other than null/undefined. An empty string also means no response.
  *
- * @param request - Raw SHIORI/3.0 request (e.g. "SHIORI/3.0 GET\r\nID: OnBoot\r\n\r\n").
+ * @param request - Raw request (e.g. "GET SHIORI/3.0\r\nID: OnBoot\r\n\r\n").
  * @returns       - Complete SHIORI/3.0 response string, or void/null to send nothing.
  */
 declare function __shiori_request(
@@ -80,10 +76,10 @@ declare function __shiori_request(
  * Called by the runtime just before the JS engine is destroyed.
  * Use this to flush data, close handles, etc.
  *
- * > **Note:** The return value is ignored. Async functions are not supported
- * > here — the runtime does not await the result.
+ * Optional, synchronous. Returning false, throwing or returning a Promise
+ * reports unload failure without retaining the session.
  */
-declare function __shiori_unload(): void;
+declare function __shiori_unload(): boolean | void;
 
 
 // =============================================================================
@@ -107,7 +103,7 @@ declare module "quickshiori" {
    * a single space — identical behaviour to `console.log`.
    *
    * Output goes to:
-   *  - the Windows debugger (via `OutputDebugStringA`) — always
+   *  - the Windows debugger (`OutputDebugStringW`) or Linux stderr
    *  - `<ghost_dir>/kashiwazaki.log`                   — when file output is enabled
    *
    * @param level - Log level ("debug" | "info" | "warn" | "error").
@@ -160,7 +156,7 @@ declare module "quickshiori" {
 
   /**
    * Enable or disable writing log entries to `kashiwazaki.log` on disk.
-   * Debug-output (`OutputDebugStringA`) is unaffected by this setting.
+   * The debugger or stderr output is unaffected by this setting.
    *
    * @param enabled - `true` to write to file, `false` to suppress file output.
    * @returns         The previous value.

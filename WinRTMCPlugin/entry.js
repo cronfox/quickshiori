@@ -1,174 +1,72 @@
-/**
- * WinRTMCPlugin – entry.js
- *
- * このファイルは qjsc によってビルド時にバイトコード（C 配列）にコンパイルされ、
- * winrtmc_plugin.dll に静的に埋め込まれます。
- *
- * 利用可能なモジュール
- *   "quickshiori"  – ログ / process.version などのユーティリティ
- *   "winrtmc"      – Windows メディアセッション制御 (MediaSession クラス)
- *
- * グローバルに公開すべき SHIORI フック関数
- *   __shiori_load(dir)       : SHIORI load / loadu に対応
- *   __shiori_request(raw)    : PLUGIN/2.0 request に対応
- *   __shiori_unload()        : SHIORI unload に対応
- */
+/** PLUGIN/2.0 entry point compiled into winrtmc_plugin.dll by qjsc. */
+import { info, error } from 'quickshiori';
+import { MediaSession } from 'winrtmc';
 
-import { info, warn, error } from "quickshiori";
-import { MediaSession } from "winrtmc";
+const NO_CONTENT = 'PLUGIN/2.0 204 No Content\r\nCharset: UTF-8\r\n\r\n';
+const BAD_REQUEST = 'PLUGIN/2.0 400 Bad Request\r\nCharset: UTF-8\r\n\r\n';
+const SERVER_ERROR = 'PLUGIN/2.0 500 Internal Server Error\r\nCharset: UTF-8\r\n\r\n';
 
-// ---------------------------------------------------------------------------
-// PLUGIN/2.0 minimal parser  (精简自 KashiwazakiParser)
-// ---------------------------------------------------------------------------
-
-const PLUGIN_STATUS = { 200: "OK", 204: "No Content", 400: "Bad Request", 500: "Internal Server Error" };
-
-/**
- * PLUGIN/2.0 リクエスト文字列をパースする。
- * @param {string} raw
- * @returns {{ method: string, version: string, headers: Object<string,string>, reference: string[] }}
- */
-function parseRequest(raw) {
-    const lines = raw.split("\r\n").filter(l => l !== "");
-    const firstLine = lines[0];
-    const method = firstLine.startsWith("GET") ? "GET"
-        : firstLine.startsWith("NOTIFY") ? "NOTIFY"
-            : (() => { throw new Error("Unknown PLUGIN method: " + firstLine) })();
-    const version = firstLine.split("/")[1];
-
-    const headers = {};
-    const reference = [];
-    for (let i = 1; i < lines.length; i++) {
-        const sep = lines[i].indexOf(": ");
-        if (sep === -1) continue;
-        const k = lines[i].slice(0, sep);
-        const v = lines[i].slice(sep + 2);
-        if (k.startsWith("Reference")) {
-            reference[parseInt(k.slice(9))] = v;
-        } else {
-            headers[k] = v;
-        }
-    }
-    return { method, version, headers, reference };
-}
-
-/**
- * PLUGIN/2.0 レスポンスオブジェクトを文字列に変換する。
- * @param {{ statusCode: number, headers?: Object<string,string>, value?: string[]  }} res
- * @returns {string}
- */
-function buildResponse({ statusCode, headers = {}, reference = [] }) {
-    const statusText = PLUGIN_STATUS[statusCode];
-    if (!statusText) throw new Error("Unknown status code: " + statusCode);
-    let s = `PLUGIN/2.0 ${statusCode} ${statusText}\r\n`;
-    for (const [k, v] of Object.entries(headers)) s += `${k}: ${v}\r\n`;
-    for (let i = 0; i < reference.length; i++) s += `Reference${i}: ${reference[i]}\r\n`;
-    return s + "\r\n";
-}
-
-// ---------------------------------------------------------------------------
-// State
-// ---------------------------------------------------------------------------
-
-/** @type {MediaSession | null} */
 let media = null;
+let lastInfo = null;
 
-// ---------------------------------------------------------------------------
-// EventDispatcher
-// ---------------------------------------------------------------------------
-class EventDispatcher {
-    constructor() {
-        this.listeners = {
-            "GET": {},
-            "NOTIFY": {},
-        };
-    }
-    dispatch(raw) {
-        let req;
-        try {
-            req = parseRequest(raw);
-        } catch (e) {
-            warn("Failed to parse request: " + e);
-            return buildResponse({ statusCode: 400, headers: { Charset: "UTF-8" } });
+function dispatch(raw) {
+    if (!raw.endsWith('\r\n\r\n') || raw.includes('\0')) return BAD_REQUEST;
+    const [requestLine, ...headers] = raw.slice(0, -4).split('\r\n');
+    if (requestLine !== 'GET PLUGIN/2.0' && requestLine !== 'NOTIFY PLUGIN/2.0') return BAD_REQUEST;
+    let id;
+    for (const line of headers) {
+        const field = /^([^:\s]+):[ \t]*([^\r\n]*)$/.exec(line);
+        if (!field) return BAD_REQUEST;
+        if (field[1] === 'ID') {
+            if (id !== undefined) return BAD_REQUEST;
+            id = field[2];
         }
-        const handlers = this.listeners[req.method] || {};
-        const handler = handlers[req.headers["ID"] ?? ""] || (() => buildResponse({ statusCode: 204, headers: { Charset: "UTF-8" } }));
-        return handler(req);
     }
-    /**
-     * Register an event handler
-     * @param {string} method 
-     * @param {string} id 
-     * @param {Function} handler 
-     */
-    on(method, id, handler) {
-        if (!this.listeners[method]) {
-            throw new Error("Unsupported method: " + method);
-        }
-        this.listeners[method][id] = handler;
+    if (!id) return BAD_REQUEST;
+    if (requestLine !== 'GET PLUGIN/2.0' || (id !== 'OnSecondChange' && id !== 'OnMenuExec')) {
+        return NO_CONTENT;
     }
-}
-
-// ---------------------------------------------------------------------------
-// SHIORI hooks  (called by winrtmc_plugin.dll)
-// ---------------------------------------------------------------------------
-
-const dispatcher = new EventDispatcher();
-let lastInfo = ""
-dispatcher.on("GET", "OnSecondChange", req => {
-    if (!media) {
-        return buildResponse({ statusCode: 500, headers: { Charset: "UTF-8" } });
-    }
+    if (!media) return NO_CONTENT;
     media.poll();
-    let metadata = media.getMetadata();
-    let info = getInfoString(metadata);
-    if (info !== lastInfo) {
-        lastInfo = info
-        return buildResponse({
-            statusCode: 200, headers: {
-                Charset: "UTF-8",
-                Event: "WinRTMC.MusicChanged",
-                EventOption: "notify",
-                Target: "__SYSTEM_ALL_GHOST__"
-            }, reference: [info]
-        });
+    const metadata = media.getMetadata();
+    if (!metadata) {
+        lastInfo = null;
+        return NO_CONTENT;
     }
-    return buildResponse({ statusCode: 204, headers: { Charset: "UTF-8" } });
-})
-dispatcher.on("GET", "OnMenuExec", req => {
-    media.poll();
-    let metadata = media.getMetadata();
-    let info = getInfoString(metadata);
-    return buildResponse({
-        statusCode: 200, headers: {
-            Charset: "UTF-8",
-            Event: "WinRTMC.MusicChanged",
-            EventOption: "notify",
-            Target: "__SYSTEM_ALL_GHOST__"
-        }, reference: [info]
-    });
-})
-function getInfoString(metadata) {
-    return [metadata.title, metadata.artist, metadata.albumTitle, metadata.albumArtist, metadata.genres.join("|"), metadata.trackNumber, metadata.albumTrackCount].join("\x01")
+
+    // A title can contain line breaks or delimiters, but must stay in Reference0.
+    const payload = [metadata.title, metadata.artist, metadata.albumTitle, metadata.albumArtist,
+        metadata.genres?.join('|'), metadata.trackNumber, metadata.albumTrackCount]
+        .map(value => String(value ?? '').replace(/[\0\x01\r\n]/g, ' ')).join('\x01');
+    if (id === 'OnSecondChange') {
+        if (payload === lastInfo) return NO_CONTENT;
+        lastInfo = payload;
+    }
+    return 'PLUGIN/2.0 200 OK\r\nCharset: UTF-8\r\nEvent: WinRTMC.MusicChanged\r\n' +
+        `EventOption: notify\r\nTarget: __SYSTEM_ALL_GHOST__\r\nReference0: ${payload}\r\n\r\n`;
 }
-
-
 
 globalThis.__shiori_load = function (dir) {
-    info("WinRTMCPlugin loaded. dir=" + dir);
+    lastInfo = null;
+    media = null;
     try {
         media = new MediaSession();
-        info("MediaSession created successfully.");
+        info('WinRTMCPlugin loaded. dir=' + dir);
     } catch (e) {
-        error("Failed to create MediaSession: " + e);
+        error('Failed to create MediaSession: ' + e);
     }
 };
 
-globalThis.__shiori_request = function (rawRequest) {
-    return dispatcher.dispatch(rawRequest);
+globalThis.__shiori_request = function (raw) {
+    try {
+        return dispatch(raw);
+    } catch (e) {
+        error('Media request failed: ' + e);
+        return SERVER_ERROR;
+    }
 };
 
 globalThis.__shiori_unload = function () {
-    info("WinRTMCPlugin unloaded.");
+    media = null;
+    lastInfo = null;
 };
-

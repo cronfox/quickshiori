@@ -1,0 +1,571 @@
+--- a/patched.c
++++ b/patched.c
+@@ -75,3 +75,3 @@
+ typedef struct {
+-    char *name;
++    JSClassID st_class_id;
+     sqlite3 *db;
+@@ -79,4 +79,2 @@
+
+-static JSClassID db_class_id;
+-
+ typedef struct {
+@@ -85,6 +83,4 @@
+
+-static JSClassID st_class_id;
+-
+ static void st_finalizer(JSRuntime *rt, JSValue val) {
+-    sqlite_st *s = JS_GetOpaque(val, st_class_id);
++    sqlite_st *s = JS_GetOpaque(val, JS_GetClassID(val));
+     if (s) {
+@@ -96,3 +92,3 @@
+
+-static JSValue new_st(JSContext *ctx, sqlite3_stmt *st) {
++static JSValue new_st(JSContext *ctx, sqlite3_stmt *st, JSClassID st_class_id) {
+     sqlite_st *s;
+@@ -100,6 +96,9 @@
+     obj = JS_NewObjectClass(ctx, st_class_id);
+-    if (JS_IsException(obj))
+-	return obj;
++    if (JS_IsException(obj)) {
++        sqlite3_finalize(st);
++        return obj;
++    }
+     s = js_mallocz(ctx, sizeof(*s));
+     if (!s) {
++        sqlite3_finalize(st);
+ 	JS_FreeValue(ctx, obj);
+@@ -113,6 +112,6 @@
+ static void db_finalizer(JSRuntime *rt, JSValue val) {
+-    sqlite_db *s = JS_GetOpaque(val, db_class_id);
++    sqlite_db *s = JS_GetOpaque(val, JS_GetClassID(val));
+     if (s) {
+ 	if (s->db)
+-	    sqlite3_close(s->db);
++	    sqlite3_close_v2(s->db);
+ 	js_free_rt(rt, s);
+@@ -122,32 +121,26 @@
+ static JSValue db_ctor(JSContext *ctx, JSValueConst new_target,
+-                       int argc, JSValueConst *argv) {
+-    sqlite_db *s;
+-    JSValue obj = JS_UNDEFINED;
+-    JSValue proto;
+-    int r;
+-    const char *name;
+-    
+-    s = js_mallocz(ctx, sizeof(*s));
+-    if (!s)
+-        return JS_EXCEPTION;
+-    name = JS_ToCString(ctx, argv[0]);
+-    if (!name)
+-	goto fail;
+-    proto = JS_GetPropertyStr(ctx, new_target, "prototype");
++                       int argc, JSValueConst *argv, int magic, JSValueConst *data) {
++    if (!JS_IsConstructor(ctx, new_target) || !JS_IsString(argv[0]))
++        return JS_ThrowTypeError(ctx, "expected new sqlite3_db(filename)");
++    JSValue proto = JS_GetPropertyStr(ctx, new_target, "prototype");
+     if (JS_IsException(proto))
+-        goto fail;
+-    obj = JS_NewObjectProtoClass(ctx, proto, db_class_id);
++        return JS_EXCEPTION;
++    JSValue obj = JS_NewObjectProtoClass(ctx, proto, (uint16_t)magic);
+     JS_FreeValue(ctx, proto);
+     if (JS_IsException(obj))
++        return obj;
++    sqlite_db *s = js_mallocz(ctx, sizeof(*s));
++    if (!s)
+         goto fail;
+     JS_SetOpaque(obj, s);
+-    r = sqlite3_open(name, &(s->db));
+-    if (r != SQLITE_OK)
+-	goto fail;
++    s->st_class_id = JS_VALUE_GET_INT(data[0]);
++    const char *name = JS_ToCString(ctx, argv[0]);
++    if (!name)
++        goto fail;
++    int rc = sqlite3_open(name, &s->db);
+     JS_FreeCString(ctx, name);
+-    return obj;
++    if (rc == SQLITE_OK)
++        return obj;
++    JS_ThrowPlainError(ctx, "sqlite3_open: %s", sqlite3_errmsg(s->db));
+  fail:
+-    if (name)
+-	JS_FreeCString(ctx, name);
+-    js_free(ctx, s);
+     JS_FreeValue(ctx, obj);
+@@ -157,4 +150,4 @@
+ static JSValue db_errmsg(JSContext *ctx, JSValueConst this_val,
+-                         int argc, JSValueConst *argv) {
+-    sqlite_db *s = JS_GetOpaque2(ctx, this_val, db_class_id);
++                         int argc, JSValueConst *argv, int magic) {
++    sqlite_db *s = JS_GetOpaque2(ctx, this_val, (uint16_t)magic);
+     if (!s)
+@@ -163,4 +156,11 @@
+ 	return JS_NewString(ctx, sqlite3_errmsg(s->db));
+-    else
+-	return JS_EXCEPTION;
++    return JS_ThrowTypeError(ctx, "database closed");
++}
++
++static const int64_t max_safe_integer = INT64_C(9007199254740991);
++
++static JSValue integer_value(JSContext *ctx, sqlite3_int64 value) {
++    if (value < -max_safe_integer || value > max_safe_integer)
++        return JS_NewBigInt64(ctx, value);
++    return JS_NewInt64(ctx, value);
+ }
+@@ -169,4 +169,4 @@
+                                     JSValueConst this_val,
+-                                    int argc, JSValueConst *argv) {
+-    sqlite_db *s = JS_GetOpaque2(ctx, this_val, db_class_id);
++                                    int argc, JSValueConst *argv, int magic) {
++    sqlite_db *s = JS_GetOpaque2(ctx, this_val, (uint16_t)magic);
+     if (!s)
+@@ -174,4 +174,4 @@
+     if (s->db)
+-	return JS_NewInt32(ctx, sqlite3_last_insert_rowid(s->db));
+-    return JS_EXCEPTION;
++        return integer_value(ctx, sqlite3_last_insert_rowid(s->db));
++    return JS_ThrowTypeError(ctx, "database closed");
+ }
+@@ -179,4 +179,4 @@
+ static JSValue db_prepare(JSContext *ctx, JSValueConst this_val,
+-                          int argc, JSValueConst *argv) {
+-    sqlite_db *s = JS_GetOpaque2(ctx, this_val, db_class_id);
++                          int argc, JSValueConst *argv, int magic) {
++    sqlite_db *s = JS_GetOpaque2(ctx, this_val, (uint16_t)magic);
+     const char *sql;
+@@ -187,3 +187,5 @@
+     if (!s->db)
+-	return JS_EXCEPTION;
++        return JS_ThrowTypeError(ctx, "database closed");
++    if (!JS_IsString(argv[0]))
++        return JS_ThrowTypeError(ctx, "expected SQL string");
+     sql = JS_ToCString(ctx, argv[0]);
+@@ -191,3 +193,3 @@
+ 	return JS_EXCEPTION;
+-    r = sqlite3_prepare_v2(s->db, sql, strlen(sql) + 1, &t, NULL);
++    r = sqlite3_prepare_v2(s->db, sql, -1, &t, NULL);
+     JS_FreeCString(ctx, sql);
+@@ -197,3 +199,3 @@
+ 	return JS_NULL;
+-    return new_st(ctx, t);
++    return new_st(ctx, t, s->st_class_id);
+ }
+@@ -201,4 +203,4 @@
+ static JSValue db_exec(JSContext *ctx, JSValueConst this_val,
+-                       int argc, JSValueConst *argv) {
+-    sqlite_db *s = JS_GetOpaque2(ctx, this_val, db_class_id);
++                       int argc, JSValueConst *argv, int magic) {
++    sqlite_db *s = JS_GetOpaque2(ctx, this_val, (uint16_t)magic);
+     int r;
+@@ -207,4 +209,6 @@
+         return JS_EXCEPTION;
+-    if (s->db == NULL)
+-	return JS_EXCEPTION;
++    if (!s->db)
++        return JS_ThrowTypeError(ctx, "database closed");
++    if (!JS_IsString(argv[0]))
++        return JS_ThrowTypeError(ctx, "expected SQL string");
+     sql = JS_ToCString(ctx, argv[0]);
+@@ -220,4 +224,4 @@
+ static JSValue db_close(JSContext *ctx, JSValueConst this_val,
+-                        int argc, JSValueConst *argv) {
+-    sqlite_db *s = JS_GetOpaque2(ctx, this_val, db_class_id);
++                        int argc, JSValueConst *argv, int magic) {
++    sqlite_db *s = JS_GetOpaque2(ctx, this_val, (uint16_t)magic);
+     if (!s)
+@@ -225,3 +229,3 @@
+     if (s->db) {
+-	sqlite3_close(s->db);
++	sqlite3_close_v2(s->db);
+ 	s->db = NULL;
+@@ -232,4 +236,4 @@
+ static JSValue st_finalize(JSContext *ctx, JSValueConst this_val,
+-                           int argc, JSValueConst *argv) {
+-    sqlite_st *s = JS_GetOpaque2(ctx, this_val, st_class_id);
++                           int argc, JSValueConst *argv, int magic) {
++    sqlite_st *s = JS_GetOpaque2(ctx, this_val, (uint16_t)magic);
+     sqlite3_stmt *st;
+@@ -241,3 +245,3 @@
+ 	return JS_TRUE;
+-    if (sqlite3_finalize(s->st) == SQLITE_OK)
++    if (sqlite3_finalize(st) == SQLITE_OK)
+ 	return JS_TRUE;
+@@ -247,4 +251,4 @@
+ static JSValue st_reset(JSContext *ctx, JSValueConst this_val,
+-                        int argc, JSValueConst *argv) {
+-    sqlite_st *s = JS_GetOpaque2(ctx, this_val, st_class_id);
++                        int argc, JSValueConst *argv, int magic) {
++    sqlite_st *s = JS_GetOpaque2(ctx, this_val, (uint16_t)magic);
+     if (!s)
+@@ -252,3 +256,3 @@
+     if (!s->st)
+-	return JS_EXCEPTION;
++        return JS_ThrowTypeError(ctx, "statement finalized");
+     if (sqlite3_reset(s->st) == SQLITE_OK)
+@@ -259,4 +263,4 @@
+ static JSValue st_clear_bindings(JSContext *ctx, JSValueConst this_val,
+-                                 int argc, JSValueConst *argv) {
+-    sqlite_st *s = JS_GetOpaque2(ctx, this_val, st_class_id);
++                                 int argc, JSValueConst *argv, int magic) {
++    sqlite_st *s = JS_GetOpaque2(ctx, this_val, (uint16_t)magic);
+     if (!s)
+@@ -264,3 +268,3 @@
+     if (!s->st)
+-	return JS_EXCEPTION;
++        return JS_ThrowTypeError(ctx, "statement finalized");
+     if (sqlite3_clear_bindings(s->st) == SQLITE_OK)
+@@ -272,4 +276,4 @@
+                                        JSValueConst this_val,
+-                                       int argc, JSValueConst *argv) {
+-    sqlite_st *s = JS_GetOpaque2(ctx, this_val, st_class_id);
++                                       int argc, JSValueConst *argv, int magic) {
++    sqlite_st *s = JS_GetOpaque2(ctx, this_val, (uint16_t)magic);
+     if (!s)
+@@ -277,3 +281,3 @@
+     if (!s->st)
+-	return JS_EXCEPTION;
++        return JS_ThrowTypeError(ctx, "statement finalized");
+     return JS_NewInt32(ctx, sqlite3_bind_parameter_count(s->st));
+@@ -281,5 +285,28 @@
+
++static int sqlite_index(JSContext *ctx, int *index, JSValueConst value) {
++    if (!JS_IsNumber(value)) {
++        JS_ThrowTypeError(ctx, "expected numeric index");
++        return -1;
++    }
++    double d;
++    if (JS_ToFloat64(ctx, &d, value))
++        return -1;
++    if (!(d >= INT32_MIN && d <= INT32_MAX) || d != (int)d) {
++        JS_ThrowRangeError(ctx, "expected a signed 32-bit integer index");
++        return -1;
++    }
++    *index = (int)d;
++    return 0;
++}
++
++static JSValue column_text(JSContext *ctx, sqlite3_stmt *st, int n) {
++    const unsigned char *text = sqlite3_column_text(st, n);
++    if (!text)
++        return JS_NULL;
++    return JS_NewStringLen(ctx, (const char *)text, sqlite3_column_bytes(st, n));
++}
++
+ static JSValue st_column_text(JSContext *ctx, JSValueConst this_val,
+-                              int argc, JSValueConst *argv) {
+-    sqlite_st *s = JS_GetOpaque2(ctx, this_val, st_class_id);
++                              int argc, JSValueConst *argv, int magic) {
++    sqlite_st *s = JS_GetOpaque2(ctx, this_val, (uint16_t)magic);
+     int n;
+@@ -288,6 +315,6 @@
+     if (!s->st)
++        return JS_ThrowTypeError(ctx, "statement finalized");
++    if (sqlite_index(ctx, &n, argv[0]))
+ 	return JS_EXCEPTION;
+-    if (JS_ToInt32(ctx, &n, argv[0]))
+-	return JS_EXCEPTION;
+-    return JS_NewString(ctx, sqlite3_column_text(s->st, n));
++    return column_text(ctx, s->st, n);
+ }
+@@ -295,4 +322,4 @@
+ static JSValue st_column_name(JSContext *ctx, JSValueConst this_val,
+-                              int argc, JSValueConst *argv) {
+-    sqlite_st *s = JS_GetOpaque2(ctx, this_val, st_class_id);
++                              int argc, JSValueConst *argv, int magic) {
++    sqlite_st *s = JS_GetOpaque2(ctx, this_val, (uint16_t)magic);
+     int n;
+@@ -301,6 +328,7 @@
+     if (!s->st)
++        return JS_ThrowTypeError(ctx, "statement finalized");
++    if (sqlite_index(ctx, &n, argv[0]))
+ 	return JS_EXCEPTION;
+-    if (JS_ToInt32(ctx, &n, argv[0]))
+-	return JS_EXCEPTION;
+-    return JS_NewString(ctx, sqlite3_column_name(s->st, n));
++    const char *name = sqlite3_column_name(s->st, n);
++    return name ? JS_NewString(ctx, name) : JS_NULL;
+ }
+@@ -308,4 +336,4 @@
+ static JSValue st_column_count(JSContext *ctx, JSValueConst this_val,
+-                               int argc, JSValueConst *argv) {
+-    sqlite_st *s = JS_GetOpaque2(ctx, this_val, st_class_id);
++                               int argc, JSValueConst *argv, int magic) {
++    sqlite_st *s = JS_GetOpaque2(ctx, this_val, (uint16_t)magic);
+     if (!s)
+@@ -313,3 +341,3 @@
+     if (!s->st)
+-	return JS_EXCEPTION;
++        return JS_ThrowTypeError(ctx, "statement finalized");
+     return JS_NewInt32(ctx, sqlite3_column_count(s->st));
+@@ -319,4 +347,4 @@
+                                       JSValueConst this_val,
+-                                      int argc, JSValueConst *argv) {
+-    sqlite_st *s = JS_GetOpaque2(ctx, this_val, st_class_id);
++                                      int argc, JSValueConst *argv, int magic) {
++    sqlite_st *s = JS_GetOpaque2(ctx, this_val, (uint16_t)magic);
+     int n;
+@@ -325,6 +353,7 @@
+     if (!s->st)
++        return JS_ThrowTypeError(ctx, "statement finalized");
++    if (sqlite_index(ctx, &n, argv[0]))
+ 	return JS_EXCEPTION;
+-    if (JS_ToInt32(ctx, &n, argv[0]))
+-	return JS_EXCEPTION;
+-    return JS_NewString(ctx, sqlite3_bind_parameter_name(s->st, n));
++    const char *name = sqlite3_bind_parameter_name(s->st, n);
++    return name ? JS_NewString(ctx, name) : JS_NULL;
+ }
+@@ -333,4 +362,4 @@
+                                        JSValueConst this_val,
+-                                       int argc, JSValueConst *argv) {
+-    sqlite_st *s = JS_GetOpaque2(ctx, this_val, st_class_id);
++                                       int argc, JSValueConst *argv, int magic) {
++    sqlite_st *s = JS_GetOpaque2(ctx, this_val, (uint16_t)magic);
+     const char *name;
+@@ -340,6 +369,8 @@
+     if (!s->st)
+-	return JS_EXCEPTION;
++        return JS_ThrowTypeError(ctx, "statement finalized");
++    if (!JS_IsString(argv[0]))
++        return JS_ThrowTypeError(ctx, "expected parameter name");
+     name = JS_ToCString(ctx, argv[0]);
+     if (!name)
+-	return JS_NULL;
++	return JS_EXCEPTION;
+     n = sqlite3_bind_parameter_index(s->st, name);
+@@ -350,4 +381,4 @@
+ static JSValue st_step(JSContext *ctx, JSValueConst this_val,
+-                       int argc, JSValueConst *argv) {
+-    sqlite_st *s = JS_GetOpaque2(ctx, this_val, st_class_id);
++                       int argc, JSValueConst *argv, int magic) {
++    sqlite_st *s = JS_GetOpaque2(ctx, this_val, (uint16_t)magic);
+     int r;
+@@ -356,3 +387,3 @@
+     if (!s->st)
+-	return JS_EXCEPTION;
++        return JS_ThrowTypeError(ctx, "statement finalized");
+     r = sqlite3_step(s->st);
+@@ -371,4 +402,4 @@
+ static JSValue st_column_value(JSContext *ctx, JSValueConst this_val,
+-                               int argc, JSValueConst *argv) {
+-    sqlite_st *s = JS_GetOpaque2(ctx, this_val, st_class_id);
++                               int argc, JSValueConst *argv, int magic) {
++    sqlite_st *s = JS_GetOpaque2(ctx, this_val, (uint16_t)magic);
+     int n;
+@@ -377,4 +408,4 @@
+     if (!s->st)
+-	return JS_EXCEPTION;
+-    if (JS_ToInt32(ctx, &n, argv[0]))
++        return JS_ThrowTypeError(ctx, "statement finalized");
++    if (sqlite_index(ctx, &n, argv[0]))
+ 	return JS_EXCEPTION;
+@@ -382,3 +413,3 @@
+     case SQLITE_INTEGER:
+-	return JS_NewInt64(ctx, sqlite3_column_int64(s->st, n));
++        return integer_value(ctx, sqlite3_column_int64(s->st, n));
+     case SQLITE_FLOAT:
+@@ -393,3 +424,3 @@
+     default:
+-	return JS_NewString(ctx, sqlite3_column_text(s->st, n));
++	return column_text(ctx, s->st, n);
+     }
+@@ -398,11 +429,5 @@
+
+-/* JS_BOOL was removed in QuickJS-NG; JS_IsInteger is not exported either */
+-static inline int JS_IsInteger(JSValueConst v) {
+-    int tag = JS_VALUE_GET_TAG(v);
+-    return tag == JS_TAG_INT || tag == JS_TAG_BIG_INT;
+-}
+-
+ static JSValue st_bind(JSContext *ctx, JSValueConst this_val,
+-                       int argc, JSValueConst *argv) {
+-    sqlite_st *s = JS_GetOpaque2(ctx, this_val, st_class_id);
++                       int argc, JSValueConst *argv, int magic) {
++    sqlite_st *s = JS_GetOpaque2(ctx, this_val, (uint16_t)magic);
+     JSValueConst a;
+@@ -412,4 +437,4 @@
+     if (!s->st)
+-	return JS_EXCEPTION;
+-    if (JS_ToInt32(ctx, &n, argv[0]))
++        return JS_ThrowTypeError(ctx, "statement finalized");
++    if (sqlite_index(ctx, &n, argv[0]))
+ 	return JS_EXCEPTION;
+@@ -421,24 +446,29 @@
+ 	r = sqlite3_bind_int(s->st, n, b);
+-    } else if (JS_IsInteger(a)) {
+-	int64_t i64;
+-	int i;
+-	double d;
+-	if (!JS_ToInt32(ctx, &i, a)) {
+-	    r = sqlite3_bind_int(s->st, n, i);
+-	} if (!JS_ToInt64(ctx, &i64, a)) {
+-	    r = sqlite3_bind_int64(s->st, n, i64);
+-	} else if (JS_ToFloat64(ctx, &d, a)) {
+-	    return JS_EXCEPTION;
+-	} else {
+-	    r = sqlite3_bind_double(s->st, n, d);
+-	}
++    } else if (JS_IsBigInt(a)) {
++        int64_t i;
++        if (JS_ToBigInt64(ctx, &i, a))
++            return JS_EXCEPTION;
++        /* QuickJS converts modulo 2^64. Only a signed 64-bit value round-trips. */
++        JSValue exact = JS_NewBigInt64(ctx, i);
++        if (JS_IsException(exact))
++            return JS_EXCEPTION;
++        bool fits = JS_IsStrictEqual(ctx, exact, a);
++        JS_FreeValue(ctx, exact);
++        if (!fits)
++            return JS_ThrowRangeError(ctx, "SQLite integers must fit in signed 64 bits");
++        r = sqlite3_bind_int64(s->st, n, i);
+     } else if (JS_IsNumber(a)) {
+-	double d;
+-	if (JS_ToFloat64(ctx, &d, a))
+-	    return JS_EXCEPTION;
+-	r = sqlite3_bind_double(s->st, n, d);
++        double d;
++        if (JS_ToFloat64(ctx, &d, a))
++            return JS_EXCEPTION;
++        if (d >= -max_safe_integer && d <= max_safe_integer && d == (int64_t)d)
++            r = sqlite3_bind_int64(s->st, n, (int64_t)d);
++        else
++            r = sqlite3_bind_double(s->st, n, d);
+     } else if (JS_IsString(a)) {
+-	const char *t;
+-	t = JS_ToCString(ctx, a);
+-	r = sqlite3_bind_text(s->st, n, t, strlen(t), SQLITE_TRANSIENT);
++        size_t size;
++        const char *t = JS_ToCStringLen(ctx, &size, a);
++        if (!t)
++            return JS_EXCEPTION;
++        r = sqlite3_bind_text64(s->st, n, t, size, SQLITE_TRANSIENT, SQLITE_UTF8);
+ 	JS_FreeCString(ctx, t);
+@@ -450,3 +480,3 @@
+ 	    return JS_EXCEPTION;
+-	r = sqlite3_bind_blob(s->st, n, buf, size, SQLITE_TRANSIENT);
++	r = sqlite3_bind_blob64(s->st, n, buf, size, SQLITE_TRANSIENT);
+     }
+@@ -460,23 +490,29 @@
+
+-static const JSCFunctionListEntry db_proto_funcs[] = {
+-    JS_CFUNC_DEF("exec", 1, db_exec),
+-    JS_CFUNC_DEF("prepare", 0, db_prepare),
+-    JS_CFUNC_DEF("last_insert_rowid", 0, db_last_insert_rowid),
+-    JS_CFUNC_DEF("errmsg", 0, db_errmsg),
+-    JS_CFUNC_DEF("close", 0, db_close),
++typedef struct {
++    const char *name;
++    int length;
++    JSCFunctionMagic *func;
++} Method;
++
++static const Method db_proto_funcs[] = {
++    {"exec", 1, db_exec},
++    {"prepare", 1, db_prepare},
++    {"last_insert_rowid", 0, db_last_insert_rowid},
++    {"errmsg", 0, db_errmsg},
++    {"close", 0, db_close},
+ };
+
+-static const JSCFunctionListEntry st_proto_funcs[] = {
+-    JS_CFUNC_DEF("column_value", 1, st_column_value),
+-    JS_CFUNC_DEF("column_text", 1, st_column_text),
+-    JS_CFUNC_DEF("column_name", 1, st_column_name),
+-    JS_CFUNC_DEF("column_count", 0, st_column_count),
+-    JS_CFUNC_DEF("bind", 2, st_bind),
+-    JS_CFUNC_DEF("bind_parameter_index", 1, st_bind_parameter_index),
+-    JS_CFUNC_DEF("bind_parameter_name", 1, st_bind_parameter_name),
+-    JS_CFUNC_DEF("bind_parameter_count", 0, st_bind_parameter_count),
+-    JS_CFUNC_DEF("step", 0, st_step),
+-    JS_CFUNC_DEF("finalize", 0, st_finalize),
+-    JS_CFUNC_DEF("reset", 0, st_reset),
+-    JS_CFUNC_DEF("clear_bindings", 0, st_clear_bindings),
++static const Method st_proto_funcs[] = {
++    {"column_value", 1, st_column_value},
++    {"column_text", 1, st_column_text},
++    {"column_name", 1, st_column_name},
++    {"column_count", 0, st_column_count},
++    {"bind", 2, st_bind},
++    {"bind_parameter_index", 1, st_bind_parameter_index},
++    {"bind_parameter_name", 1, st_bind_parameter_name},
++    {"bind_parameter_count", 0, st_bind_parameter_count},
++    {"step", 0, st_step},
++    {"finalize", 0, st_finalize},
++    {"reset", 0, st_reset},
++    {"clear_bindings", 0, st_clear_bindings},
+ };
+@@ -488,10 +524,24 @@
+
+-static int st_init(JSContext *ctx, JSModuleDef *m) {
+-    JSValue proto;
+-    JS_NewClassID(JS_GetRuntime(ctx), &st_class_id);
+-    JS_NewClass(JS_GetRuntime(ctx), st_class_id, &st_class);
+-    proto = JS_NewObject(ctx);
+-    JS_SetPropertyFunctionList(ctx, proto, st_proto_funcs,
+-                               countof(st_proto_funcs));
+-    JS_SetClassProto(ctx, st_class_id, proto);
++/* QuickJS-NG allocates IDs per runtime. Capture them in each method, not globals. */
++static int init_class(JSContext *ctx, JSClassID *id, const JSClassDef *def,
++                      const Method *methods, size_t count) {
++    JSRuntime *rt = JS_GetRuntime(ctx);
++    JS_NewClassID(rt, id);
++    if (JS_NewClass(rt, *id, def) < 0)
++        return -1;
++    JSValue proto = JS_NewObject(ctx);
++    if (JS_IsException(proto))
++        return -1;
++    for (size_t i = 0; i < count; ++i) {
++        const Method *method = methods + i;
++        JSValue func = JS_NewCFunctionMagic(ctx, method->func, method->name,
++                                             method->length, JS_CFUNC_generic_magic, *id);
++        if (JS_IsException(func) ||
++            JS_DefinePropertyValueStr(ctx, proto, method->name, func,
++                                      JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE) < 0) {
++            JS_FreeValue(ctx, proto);
++            return -1;
++        }
++    }
++    JS_SetClassProto(ctx, *id, proto);
+     return 0;
+@@ -500,15 +550,19 @@
+ static int db_init(JSContext *ctx, JSModuleDef *m) {
+-    JSValue proto, class;
+-    st_init(ctx, m);
+-    JS_NewClassID(JS_GetRuntime(ctx), &db_class_id);
+-    JS_NewClass(JS_GetRuntime(ctx), db_class_id, &db_class);
+-    proto = JS_NewObject(ctx);
+-    JS_SetPropertyFunctionList(ctx, proto, db_proto_funcs,
+-                               countof(db_proto_funcs));
+-    JS_SetClassProto(ctx, db_class_id, proto);
+-    class = JS_NewCFunction2(ctx, db_ctor, "sqlite3_db", 2,
+-                             JS_CFUNC_constructor, 0);
+-    JS_SetConstructor(ctx, class, proto);
+-    JS_SetModuleExport(ctx, m, "sqlite3_db", class);
+-    return 0;
++    JSClassID st_id = 0, db_id = 0;
++    if (init_class(ctx, &st_id, &st_class, st_proto_funcs, countof(st_proto_funcs)) < 0 ||
++        init_class(ctx, &db_id, &db_class, db_proto_funcs, countof(db_proto_funcs)) < 0)
++        return -1;
++    JSValue data = JS_NewInt32(ctx, st_id);
++    JSValue ctor = JS_NewCFunctionData2(ctx, db_ctor, "sqlite3_db", 1, db_id, 1, &data);
++    if (JS_IsException(ctor))
++        return -1;
++    JS_SetConstructorBit(ctx, ctor, true);
++    JSValue proto = JS_GetClassProto(ctx, db_id);
++    int result = JS_SetConstructor(ctx, ctor, proto);
++    JS_FreeValue(ctx, proto);
++    if (result < 0) {
++        JS_FreeValue(ctx, ctor);
++        return -1;
++    }
++    return JS_SetModuleExport(ctx, m, "sqlite3_db", ctor);
+ }
+@@ -526,3 +580,4 @@
+         return NULL;
+-    JS_AddModuleExport(ctx, m, "sqlite3_db");
++    if (JS_AddModuleExport(ctx, m, "sqlite3_db") < 0)
++        return NULL;
+     return m;

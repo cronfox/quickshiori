@@ -5,175 +5,137 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
-/*
- * quickshiori_module.cpp
- *
- * Implements the built-in "quickshiori" ES module that is compiled directly
- * into quickshiori.dll.  Any JS file can use it without a separate DLL:
- *
- *   import { log, debug, info, warn, error, setLevel, setFileOutput }
- *     from "quickshiori";
- *
- * Exports
- * -------
- *   log(level, ...args)
- *       Write a log entry at an explicit level.
- *       level: "debug" | "info" | "warn" | "error"  (case-insensitive)
- *       args:  joined with spaces, identical to console.log semantics.
- *
- *   debug(...args)  / info(...args)  / warn(...args)  / error(...args)
- *       Shorthand wrappers that hard-code the log level.
- *
- *   setLevel(level)
- *       Change the minimum recorded level at runtime.
- *       Accepts the same strings as the first argument of log().
- *       Returns the previous level string.
- *
- *   setFileOutput(enabled)
- *       Pass true/false to enable or disable writing to kashiwazaki.log.
- *       Returns the previous boolean value.
- */
+#include <iterator>
+#include <new>
+#include <stdexcept>
+#include <string>
 
 #include "quickshiori_log.h"
 #include "quickshiori_module.h"
-#include "quickjs.h"
 #include "version.h"
 
-// ---------------------------------------------------------------------------
-// Internal helpers
-// ---------------------------------------------------------------------------
+namespace {
 
-// Join JS arguments [start, argc) into a space-separated string using the
-// same stringification rules as console.log (JS_ToString on each value).
-static std::string js_args_to_string(JSContext* ctx, int argc, JSValue* argv, int start) {
-    std::string result;
-    for (int i = start; i < argc; ++i) {
-        if (i > start) result += ' ';
-        JSValue sv = JS_ToString(ctx, argv[i]);
-        const char* s = JS_ToCString(ctx, sv);
-        if (s) { result += s; JS_FreeCString(ctx, s); }
-        JS_FreeValue(ctx, sv);
+Logger& logger(JSContext* ctx) {
+    return *static_cast<Logger*>(JS_GetContextOpaque(ctx));
+}
+
+struct JsText {
+    JSContext* ctx;
+    const char* data = nullptr;
+    size_t size = 0;
+
+    JsText(JSContext* ctx, JSValueConst value) : ctx(ctx) {
+        // Convert explicitly: JS_ToCStringLen alone can fall back to an Error's
+        // message when its custom toString throws, losing the JS exception.
+        JSValue text = JS_ToString(ctx, value);
+        if (JS_IsException(text)) return;
+        data = JS_ToCStringLen(ctx, &size, text);
+        JS_FreeValue(ctx, text);
     }
-    return result;
-}
-
-// ---------------------------------------------------------------------------
-// Exported functions
-// ---------------------------------------------------------------------------
-
-// log(level, ...args)
-static JSValue js_qs_log(JSContext* ctx, JSValue /*this*/,
-                          int argc, JSValue* argv) {
-    LogLevel lv = LogLevel::INFO;
-    if (argc >= 1) {
-        const char* ls = JS_ToCString(ctx, argv[0]);
-        if (ls) { lv = log_level_from_str(ls); JS_FreeCString(ctx, ls); }
+    ~JsText() {
+        if (data) JS_FreeCString(ctx, data);
     }
-    log_write(lv, js_args_to_string(ctx, argc, argv, 1));
-    return JS_UNDEFINED;
-}
-
-// debug(...args)
-static JSValue js_qs_debug(JSContext* ctx, JSValue /*this*/,
-                            int argc, JSValue* argv) {
-    log_write(LogLevel::DEBUG, js_args_to_string(ctx, argc, argv, 0));
-    return JS_UNDEFINED;
-}
-
-// info(...args)
-static JSValue js_qs_info(JSContext* ctx, JSValue /*this*/,
-                           int argc, JSValue* argv) {
-    log_write(LogLevel::INFO, js_args_to_string(ctx, argc, argv, 0));
-    return JS_UNDEFINED;
-}
-
-// warn(...args)
-static JSValue js_qs_warn(JSContext* ctx, JSValue /*this*/,
-                           int argc, JSValue* argv) {
-    log_write(LogLevel::WARN, js_args_to_string(ctx, argc, argv, 0));
-    return JS_UNDEFINED;
-}
-
-// error(...args)
-static JSValue js_qs_error(JSContext* ctx, JSValue /*this*/,
-                            int argc, JSValue* argv) {
-    log_write(LogLevel::ERR, js_args_to_string(ctx, argc, argv, 0));
-    return JS_UNDEFINED;
-}
-
-// setLevel(levelStr) — returns the previous level string
-static JSValue js_qs_set_level(JSContext* ctx, JSValue /*this*/,
-                                int argc, JSValue* argv) {
-    const char* prev = log_level_str(g_log_level);
-    if (argc >= 1) {
-        const char* ls = JS_ToCString(ctx, argv[0]);
-        if (ls) {
-            g_log_level = log_level_from_str(ls);
-            JS_FreeCString(ctx, ls);
-        }
-    }
-    return JS_NewString(ctx, prev);
-}
-
-// setFileOutput(bool) — returns the previous boolean value
-static JSValue js_qs_set_file_output(JSContext* ctx, JSValue /*this*/,
-                                      int argc, JSValue* argv) {
-    bool prev = g_log_to_file;
-    if (argc >= 1)
-        g_log_to_file = JS_ToBool(ctx, argv[0]) != 0;
-    return JS_NewBool(ctx, prev);
-}
-
-// ---------------------------------------------------------------------------
-// Module registration
-// ---------------------------------------------------------------------------
-
-// Function-based exports (registered via JSCFunctionListEntry).
-static const JSCFunctionListEntry qs_module_funcs[] = {
-    JS_CFUNC_DEF("log",           1, js_qs_log),
-    JS_CFUNC_DEF("debug",         0, js_qs_debug),
-    JS_CFUNC_DEF("info",          0, js_qs_info),
-    JS_CFUNC_DEF("warn",          0, js_qs_warn),
-    JS_CFUNC_DEF("error",         0, js_qs_error),
-    JS_CFUNC_DEF("setLevel",      1, js_qs_set_level),
-    JS_CFUNC_DEF("setFileOutput", 1, js_qs_set_file_output),
+    JsText(const JsText&) = delete;
+    JsText& operator=(const JsText&) = delete;
 };
 
-// Module initializer — called by QuickJS when the module is first imported.
-static int js_quickshiori_module_init(JSContext* ctx, JSModuleDef* m) {
-    // ---- function exports --------------------------------------------------
-    if (JS_SetModuleExportList(ctx, m,
-                               qs_module_funcs,
-                               sizeof(qs_module_funcs) / sizeof(qs_module_funcs[0])) != 0)
-        return -1;
-
-    // ---- process : { version, versions } ----------------------------------
-    // process.version  : string  e.g. "0.0.1"
-    // process.versions : { quickshiori, "quickjs-ng" }
-    JSValue versions = JS_NewObject(ctx);
-    JS_SetPropertyStr(ctx, versions, "quickshiori",
-                      JS_NewString(ctx, QUICKSHIORI_VERSION));
-    JS_SetPropertyStr(ctx, versions, "quickjs-ng",
-                      JS_NewString(ctx, JS_GetVersion()));
-
-    JSValue process = JS_NewObject(ctx);
-    JS_SetPropertyStr(ctx, process, "version",
-                      JS_NewString(ctx, QUICKSHIORI_VERSION));
-    JS_SetPropertyStr(ctx, process, "versions", versions);
-
-    if (JS_SetModuleExport(ctx, m, "process", process) != 0)
-        return -1;
-
-    return 0;
+bool read_level(JSContext* ctx, JSValueConst value, LogLevel& level) {
+    JsText text(ctx, value);
+    if (!text.data) return false;
+    level = log_level_from_str({text.data, text.size});
+    return true;
 }
 
+JSValue write_log(JSContext* ctx, LogLevel level, int argc, JSValueConst* argv, int start) {
+    try {
+        std::string message;
+        for (int i = start; i < argc; ++i) {
+            JsText text(ctx, argv[i]);
+            if (!text.data) return JS_EXCEPTION;
+            if (i != start) message.push_back(' ');
+            message.append(text.data, text.size);
+        }
+        logger(ctx).write(level, message);
+        return JS_UNDEFINED;
+    } catch (const std::bad_alloc&) {
+        return JS_ThrowOutOfMemory(ctx);
+    } catch (const std::length_error&) {
+        return JS_ThrowRangeError(ctx, "Log entry too long");
+    }
+}
+
+JSValue js_log(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    LogLevel level = LogLevel::INFO;
+    if (argc && !read_level(ctx, argv[0], level)) return JS_EXCEPTION;
+    return write_log(ctx, level, argc, argv, 1);
+}
+
+template <LogLevel level>
+JSValue js_log_at(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    return write_log(ctx, level, argc, argv, 0);
+}
+
+JSValue js_set_level(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    Logger& log = logger(ctx);
+    LogLevel next = log.level;
+    if (argc && !read_level(ctx, argv[0], next)) return JS_EXCEPTION;
+    JSValue previous = JS_NewString(ctx, log_level_str(log.level));
+    if (!JS_IsException(previous)) log.level = next;
+    return previous;
+}
+
+JSValue js_set_file_output(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    Logger& log = logger(ctx);
+    bool previous = log.file_output;
+    if (argc) {
+        int enabled = JS_ToBool(ctx, argv[0]);
+        if (enabled < 0) return JS_EXCEPTION;
+        log.file_output = enabled != 0;
+    }
+    return JS_NewBool(ctx, previous);
+}
+
+const JSCFunctionListEntry kFunctions[] = {
+    JS_CFUNC_DEF("log",           1, js_log),
+    JS_CFUNC_DEF("debug",         0, js_log_at<LogLevel::DEBUG>),
+    JS_CFUNC_DEF("info",          0, js_log_at<LogLevel::INFO>),
+    JS_CFUNC_DEF("warn",          0, js_log_at<LogLevel::WARN>),
+    JS_CFUNC_DEF("error",         0, js_log_at<LogLevel::ERR>),
+    JS_CFUNC_DEF("setLevel",      1, js_set_level),
+    JS_CFUNC_DEF("setFileOutput", 1, js_set_file_output),
+};
+
+int define_string(JSContext* ctx, JSValueConst obj, const char* key, const char* value) {
+    JSValue text = JS_NewString(ctx, value);
+    if (JS_IsException(text)) return -1;
+    return JS_DefinePropertyValueStr(ctx, obj, key, text, JS_PROP_C_W_E);
+}
+
+int init_exports(JSContext* ctx, JSModuleDef* module) {
+    if (JS_SetModuleExportList(ctx, module, kFunctions, std::size(kFunctions)) < 0 ||
+        JS_HasException(ctx)) return -1;
+
+    JSValue process = JS_NewObject(ctx);
+    if (JS_IsException(process)) return -1;
+    JSValue versions = JS_NewObject(ctx);
+    if (JS_IsException(versions) ||
+        JS_DefinePropertyValueStr(ctx, process, "versions", versions, JS_PROP_C_W_E) < 0 ||
+        // process owns versions from here on.
+        define_string(ctx, process, "version", QUICKSHIORI_VERSION) < 0 ||
+        define_string(ctx, versions, "quickshiori", QUICKSHIORI_VERSION) < 0 ||
+        define_string(ctx, versions, "quickjs-ng", JS_GetVersion()) < 0) {
+        JS_FreeValue(ctx, process);
+        return -1;
+    }
+    return JS_SetModuleExport(ctx, module, "process", process);
+}
+
+} // namespace
+
 JSModuleDef* js_init_module_quickshiori(JSContext* ctx, const char* module_name) {
-    JSModuleDef* m = JS_NewCModule(ctx, module_name, js_quickshiori_module_init);
-    if (!m) return nullptr;
-    // Register all named exports (functions + value slots).
-    JS_AddModuleExportList(ctx, m,
-                           qs_module_funcs,
-                           sizeof(qs_module_funcs) / sizeof(qs_module_funcs[0]));
-    JS_AddModuleExport(ctx, m, "process");
-    return m;
+    JSModuleDef* module = JS_NewCModule(ctx, module_name, init_exports);
+    if (!module || JS_AddModuleExportList(ctx, module, kFunctions, std::size(kFunctions)) < 0 ||
+        JS_AddModuleExport(ctx, module, "process") < 0) return nullptr;
+    return module;
 }

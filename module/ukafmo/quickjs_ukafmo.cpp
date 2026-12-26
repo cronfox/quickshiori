@@ -8,269 +8,145 @@
 #include <windows.h>
 #include <cstdint>
 #include <cstring>
+#include <memory>
+#include <optional>
 #include <string>
-#include <vector>
+#include <string_view>
 #include <unordered_map>
 
-extern "C" {
 #include "quickjs.h"
-}
 
-// ---------------------------------------------------------------------------
-// Internal: CP_ACP → UTF-8 conversion
-// ---------------------------------------------------------------------------
+namespace {
+using Handle = std::unique_ptr<void, decltype(&CloseHandle)>;
+using View = std::unique_ptr<const void, decltype(&UnmapViewOfFile)>;
 
-static std::string cp_acp_to_utf8(const char* src, int len) {
-    if (!src || len == 0) return {};
-    int wlen = MultiByteToWideChar(CP_ACP, 0, src, len, nullptr, 0);
-    if (wlen <= 0) return {};
-    std::wstring wide(wlen, L'\0');
-    MultiByteToWideChar(CP_ACP, 0, src, len, wide.data(), wlen);
-    int u8len = WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), wlen, nullptr, 0, nullptr, nullptr);
-    if (u8len <= 0) return {};
-    std::string result(u8len, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), wlen, result.data(), u8len, nullptr, nullptr);
-    return result;
-}
-
-// ---------------------------------------------------------------------------
-// Internal: FMO line parser
-// ---------------------------------------------------------------------------
-// Format: {32-byte-id}.{key}\x01{value}\r\n
-
-struct FmoLine {
-    std::string id;
-    std::string key;
-    std::string value;
-};
-
-static bool parse_fmo_line(const char* line, size_t len, FmoLine* out) {
-    const char* dot = nullptr;
-    const char* delim = nullptr;
-
-    for (const char* p = line; p < line + len; ++p) {
-        if (*p == '.' && !dot) {
-            dot = p;
-        } else if (*p == '\x01' && !delim) {
-            delim = p;
-        }
-    }
-
-    if (!dot || !delim || delim < dot) return false;
-
-    out->id.assign(line, dot - line);
-    out->key.assign(dot + 1, delim - dot - 1);
-    out->value.assign(delim + 1, line + len - delim - 1);
-    return true;
-}
-
-// ---------------------------------------------------------------------------
-// Internal: Read raw FMO data
-// ---------------------------------------------------------------------------
-// Tries SakuraUnicode (UTF-8) first, then Sakura (CP_ACP → UTF-8).
-// Acquires FMO Mutex for exclusive read; silently skips on failure.
-
-struct RawFmo {
-    std::string name;
-    std::string data;
-};
-
-static bool read_fmo_impl(RawFmo* out) {
-    static const wchar_t* const mutex_names[] = { L"SakuraUnicodeFMO", L"SakuraFMO" };
-    static const wchar_t* const fmo_names[]    = { L"SakuraUnicode",   L"Sakura" };
-    static const bool is_utf8[]                = { true,               false };
-
-    for (int i = 0; i < 2; ++i) {
-        HANDLE hMutex = OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, mutex_names[i]);
-        if (!hMutex) {
-            continue;
-        }
-
-        DWORD wait_result = WaitForSingleObject(hMutex, 100);
-        bool locked = (wait_result == WAIT_OBJECT_0 || wait_result == WAIT_ABANDONED);
-        if (!locked) {
-            CloseHandle(hMutex);
-            continue;
-        }
-
-        HANDLE hFmo = OpenFileMappingW(FILE_MAP_READ, FALSE, fmo_names[i]);
-        if (!hFmo) {
-            ReleaseMutex(hMutex);
-            CloseHandle(hMutex);
-            continue;
-        }
-
-        char* raw = static_cast<char*>(MapViewOfFile(hFmo, FILE_MAP_READ, 0, 0, 0));
-        if (!raw) {
-            ReleaseMutex(hMutex);
-            CloseHandle(hMutex);
-            CloseHandle(hFmo);
-            continue;
-        }
-
-        MEMORY_BASIC_INFORMATION mbi{};
-        SIZE_T queried = VirtualQuery(raw, &mbi, sizeof(mbi));
-        if (queried != sizeof(mbi) || mbi.RegionSize < sizeof(uint32_t)) {
-            UnmapViewOfFile(raw);
-            CloseHandle(hFmo);
-            ReleaseMutex(hMutex);
-            CloseHandle(hMutex);
-            continue;
-        }
-
-        uint32_t header_len = *reinterpret_cast<const uint32_t*>(raw);
-        size_t max_data_len = static_cast<size_t>(mbi.RegionSize) - sizeof(uint32_t);
-        const char* data = raw + sizeof(uint32_t);
-
-        size_t content_len = 0;
-        if (header_len <= max_data_len) {
-            content_len = static_cast<size_t>(header_len);
-        } else {
-            const void* nul_pos = std::memchr(data, '\0', max_data_len);
-            content_len = nul_pos ? static_cast<size_t>(static_cast<const char*>(nul_pos) - data)
-                                  : max_data_len;
-        }
-
-        std::string content(data, content_len);
-        if (is_utf8[i]) {
-            out->data = std::move(content);
-        } else {
-            out->data = cp_acp_to_utf8(content.c_str(), static_cast<int>(content.size()));
-        }
-
-        char name_buf[32];
-        WideCharToMultiByte(CP_UTF8, 0, fmo_names[i], -1, name_buf, sizeof(name_buf), nullptr, nullptr);
-        out->name = name_buf;
-
-        ReleaseMutex(hMutex);
-        CloseHandle(hMutex);
-        UnmapViewOfFile(raw);
-        CloseHandle(hFmo);
-        return true;
-    }
-
-    return false;
-}
-
-// ---------------------------------------------------------------------------
-// Internal: Parse raw FMO data into structured entries
-// ---------------------------------------------------------------------------
-
-struct FmoEntry {
-    std::string id;
-    std::unordered_map<std::string, std::string> fields;
-};
-
-static std::vector<FmoEntry> parse_fmo_data(const std::string& data) {
-    std::unordered_map<std::string, std::unordered_map<std::string, std::string>> map;
-
-    const char* p = data.data();
-    const char* end = data.data() + data.size();
-
-    while (p < end) {
-        const char* line_start = p;
-        while (p < end && *p != '\r' && *p != '\n') ++p;
-
-        size_t line_len = p - line_start;
-        if (line_len > 0) {
-            FmoLine line;
-            if (parse_fmo_line(line_start, line_len, &line)) {
-                map[line.id][line.key] = std::move(line.value);
-            }
-        }
-
-        if (p < end && *p == '\r') ++p;
-        if (p < end && *p == '\n') ++p;
-    }
-
-    std::vector<FmoEntry> result;
-    result.reserve(map.size());
-    for (auto& [id, fields] : map) {
-        FmoEntry entry;
-        entry.id = std::move(id);
-        entry.fields = std::move(fields);
-        result.push_back(std::move(entry));
+static std::optional<std::string> acp_to_utf8(const char* bytes, int length) {
+    if (!length) return std::string{};
+    int count = MultiByteToWideChar(CP_ACP, 0, bytes, length, nullptr, 0);
+    if (!count) return std::nullopt;
+    std::wstring wide(count, L'\0');
+    if (!MultiByteToWideChar(CP_ACP, 0, bytes, length, wide.data(), count)) return std::nullopt;
+    int size = WideCharToMultiByte(CP_UTF8, 0, wide.data(), count, nullptr, 0, nullptr, nullptr);
+    if (!size) return std::nullopt;
+    std::string result(size, '\0');
+    if (!WideCharToMultiByte(CP_UTF8, 0, wide.data(), count, result.data(), size, nullptr, nullptr)) {
+        return std::nullopt;
     }
     return result;
 }
 
-// ---------------------------------------------------------------------------
-// JS: isRunning
-// ---------------------------------------------------------------------------
-// SSP holds mutex "ssp", Materia/CROW hold "sakura".
-// Either one indicates baseware is running.
+static std::optional<std::string> read_mapping(const wchar_t* name, const wchar_t* mutex_name, bool utf8) {
+    Handle mutex(OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, mutex_name), CloseHandle);
+    // Older basewares can lack a mutex; never bypass one that is busy or inaccessible.
+    if (!mutex && GetLastError() != ERROR_FILE_NOT_FOUND) return std::nullopt;
+    if (mutex) {
+        DWORD result = WaitForSingleObject(mutex.get(), 100);
+        if (result != WAIT_OBJECT_0 && result != WAIT_ABANDONED) return std::nullopt;
+    }
+    std::unique_ptr<void, decltype(&ReleaseMutex)> lock(mutex.get(), ReleaseMutex);
+    Handle mapping(OpenFileMappingW(FILE_MAP_READ, FALSE, name), CloseHandle);
+    if (!mapping) return std::nullopt;
+    View view(MapViewOfFile(mapping.get(), FILE_MAP_READ, 0, 0, 0), UnmapViewOfFile);
+    if (!view) return std::nullopt;
+
+    // UKADOC FMO: the first DWORD is total allocated capacity, including the
+    // header and terminator. Never treat it as a string length or include padding.
+    MEMORY_BASIC_INFORMATION region{};
+    uint32_t capacity;
+    if (!VirtualQuery(view.get(), &region, sizeof region) || region.State != MEM_COMMIT ||
+        region.RegionSize < sizeof capacity) return std::nullopt;
+    std::memcpy(&capacity, view.get(), sizeof capacity);
+    if (capacity <= sizeof capacity || capacity > region.RegionSize || capacity > 65536) return std::nullopt;
+    const char* data = static_cast<const char*>(view.get()) + sizeof capacity;
+    const auto* end = static_cast<const char*>(std::memchr(data, '\0', capacity - sizeof capacity));
+    if (!end) return std::nullopt;
+    if (utf8) return std::string(data, end);
+    return acp_to_utf8(data, static_cast<int>(end - data));
+}
+
+static std::optional<std::string> read_fmo() {
+    auto unicode = read_mapping(L"SakuraUnicode", L"SakuraUnicodeFMO", true);
+    if (unicode) return unicode;
+    return read_mapping(L"Sakura", L"SakuraFMO", false);
+}
 
 static JSValue js_is_running(JSContext* ctx, JSValueConst, int, JSValueConst*) {
-    HANDLE h1 = OpenMutexW(MUTEX_ALL_ACCESS, FALSE, L"ssp");
-    HANDLE h2 = OpenMutexW(MUTEX_ALL_ACCESS, FALSE, L"sakura");
-
-    bool running = (h1 != nullptr) || (h2 != nullptr);
-
-    if (h1) CloseHandle(h1);
-    if (h2) CloseHandle(h2);
-
-    return JS_NewBool(ctx, running);
+    for (auto name : { L"ssp", L"sakura" }) {
+        Handle mutex(OpenMutexW(SYNCHRONIZE, FALSE, name), CloseHandle);
+        if (mutex) return JS_TRUE;
+    }
+    return JS_FALSE;
 }
 
-// ---------------------------------------------------------------------------
-// JS: readFMO
-// ---------------------------------------------------------------------------
-// Returns array of objects, each with "id" and all FMO key-value pairs.
+using Fields = std::unordered_map<std::string, std::string_view>;
+using Entries = std::unordered_map<std::string_view, Fields>;
 
-static JSValue js_read_fmo(JSContext* ctx, JSValueConst, int, JSValueConst*) {
-    RawFmo raw;
-    if (!read_fmo_impl(&raw)) {
-        return JS_NewArray(ctx);
+static Entries parse_entries(std::string_view data) {
+    Entries entries;
+    while (!data.empty()) {
+        auto length = data.find_first_of("\r\n");
+        auto line = data.substr(0, length);
+        data.remove_prefix(length == data.npos ? data.size() : length + 1);
+        auto dot = line.find('.');
+        auto delimiter = line.find('\x01');
+        if (!dot || dot == line.npos || delimiter == line.npos || delimiter <= dot + 1) continue;
+        auto field = line.substr(dot + 1, delimiter - dot - 1);
+        if (field == "id") continue; // The identifier belongs to the entry, not the field list.
+        entries[line.substr(0, dot)][std::string(field)] = line.substr(delimiter + 1);
     }
+    return entries;
+}
 
-    auto entries = parse_fmo_data(raw.data);
+static bool define_field(JSContext* ctx, JSValueConst obj, const char* key, std::string_view value) {
+    JSValue text = JS_NewStringLen(ctx, value.data(), value.size());
+    return !JS_IsException(text) && JS_DefinePropertyValueStr(ctx, obj, key, text, JS_PROP_C_W_E) >= 0;
+}
 
-    JSValue arr = JS_NewArray(ctx);
-    uint32_t idx = 0;
-    for (auto& entry : entries) {
-        JSValue obj = JS_NewObject(ctx);
-        JS_SetPropertyStr(ctx, obj, "id", JS_NewStringLen(ctx, entry.id.c_str(), entry.id.size()));
-        for (auto& [key, value] : entry.fields) {
-            JS_SetPropertyStr(ctx, obj, key.c_str(), JS_NewStringLen(ctx, value.c_str(), value.size()));
+static JSValue js_read_fmo(JSContext* ctx, JSValueConst, int, JSValueConst*) try {
+    auto raw = read_fmo();
+    if (!raw) return JS_NewArray(ctx);
+    auto entries = parse_entries(*raw);
+    JSValue result = JS_NewArray(ctx);
+    if (JS_IsException(result)) return JS_EXCEPTION;
+    uint32_t index = 0;
+    for (const auto& [id, fields] : entries) {
+        JSValue entry = JS_NewObject(ctx);
+        bool ok = !JS_IsException(entry) && define_field(ctx, entry, "id", id);
+        for (const auto& [key, value] : fields) {
+            if (!ok) break;
+            ok = define_field(ctx, entry, key.c_str(), value);
         }
-        JS_SetPropertyUint32(ctx, arr, idx++, obj);
+        if (!ok || JS_DefinePropertyValueUint32(ctx, result, index++, entry, JS_PROP_C_W_E) < 0) {
+            if (!ok) JS_FreeValue(ctx, entry);
+            JS_FreeValue(ctx, result);
+            return JS_EXCEPTION;
+        }
     }
-    return arr;
+    return result;
+} catch (const std::bad_alloc&) {
+    return JS_ThrowOutOfMemory(ctx);
 }
 
-// ---------------------------------------------------------------------------
-// JS: readFMORaw
-// ---------------------------------------------------------------------------
-// Returns raw FMO data as UTF-8 string, or null if not found.
-// Tries SakuraUnicode first, then Sakura.
-
-static JSValue js_read_fmo_raw(JSContext* ctx, JSValueConst, int, JSValueConst*) {
-    RawFmo raw;
-    if (!read_fmo_impl(&raw)) {
-        return JS_NULL;
-    }
-    return JS_NewStringLen(ctx, raw.data.data(), raw.data.size());
+static JSValue js_read_fmo_raw(JSContext* ctx, JSValueConst, int, JSValueConst*) try {
+    auto raw = read_fmo();
+    return raw ? JS_NewStringLen(ctx, raw->data(), raw->size()) : JS_NULL;
+} catch (const std::bad_alloc&) {
+    return JS_ThrowOutOfMemory(ctx);
 }
-
-// ---------------------------------------------------------------------------
-// Module Definition
-// ---------------------------------------------------------------------------
 
 static const JSCFunctionListEntry ukafmo_funcs[] = {
-    JS_CFUNC_DEF("isRunning",  0, js_is_running),
-    JS_CFUNC_DEF("readFMO",    0, js_read_fmo),
+    JS_CFUNC_DEF("isRunning", 0, js_is_running),
+    JS_CFUNC_DEF("readFMO", 0, js_read_fmo),
     JS_CFUNC_DEF("readFMORaw", 0, js_read_fmo_raw),
 };
 
 static int js_ukafmo_module_init(JSContext* ctx, JSModuleDef* m) {
-    return JS_SetModuleExportList(ctx, m, ukafmo_funcs,
-                                  sizeof(ukafmo_funcs) / sizeof(ukafmo_funcs[0]));
+    return JS_SetModuleExportList(ctx, m, ukafmo_funcs, std::size(ukafmo_funcs));
 }
+} // namespace
 
 extern "C" __declspec(dllexport) JSModuleDef* js_init_module(JSContext* ctx, const char* module_name) {
     JSModuleDef* m = JS_NewCModule(ctx, module_name, js_ukafmo_module_init);
-    if (!m) return nullptr;
-    JS_AddModuleExportList(ctx, m, ukafmo_funcs,
-                           sizeof(ukafmo_funcs) / sizeof(ukafmo_funcs[0]));
+    if (!m || JS_AddModuleExportList(ctx, m, ukafmo_funcs, std::size(ukafmo_funcs)) < 0) return nullptr;
     return m;
 }

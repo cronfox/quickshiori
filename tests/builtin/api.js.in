@@ -1,0 +1,40 @@
+import { log, debug, info, warn, error, setLevel, process } from 'quickshiori';
+
+function check(condition, message) {
+    if (!condition) throw new Error(message);
+}
+
+globalThis.__shiori_request = function (request) {
+    check(request === 'test', 'unexpected request');
+    check(process.version === '@CMAKE_PROJECT_VERSION@', 'wrong runtime version');
+    check(process.versions.quickshiori === process.version, 'inconsistent version');
+    const engine = process.versions['quickjs-ng'];
+    check(typeof engine === 'string' && /^\d+\.\d+\.\d+/.test(engine), 'missing engine version');
+
+    check(setLevel('DeBuG') === 'info', 'unexpected initial log level');
+    const failure = new Error('conversion failed');
+    const bad = { toString() { throw failure; } };
+    // QuickJS's direct C-string conversion can fall back to Error.message.
+    const badError = Object.assign(new Error('not a fallback'), bad);
+    let convertedLater = false;
+    const later = { toString() { convertedLater = true; return 'later'; } };
+    for (const call of [
+        () => setLevel(bad),
+        () => log(bad, later),
+        () => log('info', 'prefix', bad, later),
+        () => debug(badError),
+        () => info(bad),
+        () => warn(bad),
+        () => error(bad),
+    ]) {
+        let thrown;
+        try { call(); } catch (e) { thrown = e; }
+        check(thrown === failure, `conversion exception lost: ${call}`);
+        check(!convertedLater, 'continued past a throwing argument');
+    }
+    check(setLevel('warn') === 'debug', 'throwing conversion changed the level');
+    check(setLevel('error') === 'warn', 'warn did not round-trip');
+    check(setLevel('none') === 'error', 'error did not round-trip');
+    check(setLevel('info') === 'none', 'none did not round-trip');
+    return 'ok';
+};

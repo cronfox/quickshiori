@@ -1,19 +1,77 @@
 cmake_minimum_required(VERSION 3.20)
-project(QuickShiori VERSION 0.0.3 LANGUAGES C CXX) 
+project(QuickShiori VERSION 0.0.3 LANGUAGES C CXX)
 
-set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/dist")
-set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/dist")
-
-configure_file(src/version.h.in src/version.h)
-# Project License: BSD 3-Clause
-# This project statically links QuickJS-NG which is licensed under the MIT License.
-# See LICENSE file for complete license information.
-set(CMAKE_CXX_STANDARD 17)
+include(CTest)
+set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/dist")
+set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/dist")
+set(CMAKE_PDB_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/dist")
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # The host loads an absolute path, potentially from an unrelated cwd.
+    set(CMAKE_BUILD_RPATH_USE_ORIGIN ON)
+    set(CMAKE_INSTALL_RPATH "$ORIGIN")
+elseif(NOT WIN32)
+    message(FATAL_ERROR "QuickShiori supports Linux and Windows")
+endif()
 
+option(QUICKSHIORI_WINRT "Build Windows MediaSession and the embedded plugin (C++/WinRT)" ${MSVC})
+option(QUICKSHIORI_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer on Linux" OFF)
+if(QUICKSHIORI_SANITIZERS)
+    if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        message(FATAL_ERROR "QUICKSHIORI_SANITIZERS requires Linux")
+    endif()
+    add_compile_options(-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
+    add_link_options(-fsanitize=address,undefined)
+endif()
+if(MSVC)
+    add_compile_options(/utf-8 $<$<COMPILE_LANGUAGE:CXX>:/EHsc>)
+endif()
+if(WIN32)
+    add_compile_definitions(WIN32_LEAN_AND_MEAN NOMINMAX)
+endif()
+
+configure_file(src/version.h.in src/version.h @ONLY)
+file(WRITE "${PROJECT_BINARY_DIR}/quickshiori-version.txt" "${PROJECT_VERSION}\n")
 add_subdirectory(3rd)
-
 add_subdirectory(src)
 add_subdirectory(module)
-add_subdirectory(WinRTMCPlugin)
+if(QUICKSHIORI_WINRT)
+    add_subdirectory(WinRTMCPlugin)
+endif()
 
+# Keep CI and end-user installs on the same allowlist. Never ship test fixtures.
+add_custom_target(quickshiori_cli ALL DEPENDS qjs_exe)
+set(runtime_targets quickshiori qjs qjs_exe quickjs_sqlite3 ukadll)
+set(runtime_files README.md LICENSE quickshiori.d.ts module/ukadll/ukadll.d.ts
+    module/ukadll/saori.js module/ukadll/saori.d.ts
+    module/ukadll/saori-client.js module/ukadll/saori-client.d.ts)
+if(WIN32)
+    list(APPEND runtime_targets ukafmo)
+    list(APPEND runtime_files module/ukafmo/ukafmo.d.ts)
+endif()
+if(QUICKSHIORI_WINRT)
+    list(APPEND runtime_targets winrtmc winrtmc_plugin)
+    list(APPEND runtime_files module/winrtmc/winrtmc.d.ts)
+endif()
+install(TARGETS ${runtime_targets}
+    RUNTIME DESTINATION . COMPONENT QuickShiori
+    LIBRARY DESTINATION . COMPONENT QuickShiori)
+install(FILES ${runtime_files} DESTINATION . COMPONENT QuickShiori)
+install(FILES 3rd/quickjs/LICENSE DESTINATION licenses RENAME QuickJS-NG.txt COMPONENT QuickShiori)
+install(FILES 3rd/qjs-ng-sqlite3/LICENSE.txt DESTINATION licenses RENAME qjs-ng-sqlite3.txt COMPONENT QuickShiori)
+if(MSVC)
+    foreach(target IN LISTS runtime_targets)
+        install(FILES "$<TARGET_PDB_FILE:${target}>" DESTINATION .
+            CONFIGURATIONS Debug RelWithDebInfo COMPONENT QuickShiori)
+    endforeach()
+endif()
+
+if(BUILD_TESTING)
+    add_subdirectory(tests)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_subdirectory(tests/yaya)
+        add_subdirectory(tests/yassp)
+    endif()
+endif()
