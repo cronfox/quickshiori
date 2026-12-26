@@ -101,9 +101,15 @@ struct Library {
 
     explicit Library(const fs::path& path) {
 #ifdef _WIN32
-        handle = LoadLibraryExW(path.c_str(), nullptr,
+        // CMake passes D:/... paths. The Windows loader needs native separators
+        // to search the DLL's own directory for dependencies such as qjs.dll.
+        auto absolute = fs::absolute(path);
+        handle = LoadLibraryExW(absolute.make_preferred().c_str(), nullptr,
             LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if (!handle) throw std::runtime_error("LoadLibraryExW: " + std::to_string(GetLastError()) + " " + utf8(path));
+        if (!handle) {
+            const DWORD error = GetLastError();
+            throw std::runtime_error("LoadLibraryExW: " + std::to_string(error) + " " + utf8(absolute));
+        }
 #else
         handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
         if (!handle) throw std::runtime_error(dlerror());
