@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(QuickShiori VERSION 0.0.3 LANGUAGES C CXX)
+project(QuickShiori VERSION 0.1.0 LANGUAGES C CXX)
 
 include(CTest)
 set(CMAKE_CXX_STANDARD 20)
