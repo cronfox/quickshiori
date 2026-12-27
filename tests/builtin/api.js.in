@@ -6,8 +6,15 @@ function check(condition, message) {
 
 globalThis.__shiori_request = function (request) {
     check(request === 'test', 'unexpected request');
-    check(process.version === '@CMAKE_PROJECT_VERSION@', 'wrong runtime version');
+    const core = '@CMAKE_PROJECT_VERSION@';
+    const tag = '@QUICKSHIORI_RELEASE_TAG@';
+    check(process.version === (tag ? tag.slice(1) : core), 'wrong runtime version');
     check(process.versions.quickshiori === process.version, 'inconsistent version');
+    if (process.version !== core) {
+        check(process.version.startsWith(`${core}-rc`), 'wrong release candidate base');
+        const identifiers = process.version.slice(core.length + 1).split('.');
+        check(identifiers.every(id => /^(?!0\d+$)[A-Za-z0-9-]+$/.test(id)), 'invalid SemVer prerelease');
+    }
     const engine = process.versions['quickjs-ng'];
     check(typeof engine === 'string' && /^\d+\.\d+\.\d+/.test(engine), 'missing engine version');
 

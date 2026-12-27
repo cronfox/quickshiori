@@ -170,8 +170,8 @@ declare module "quickshiori" {
   /** Runtime process information, analogous to Node.js `process`. */
   export const process: {
     /**
-     * QuickShiori version string, e.g. `"0.0.1"`.
-     * Resolved at compile time from the CMake project version.
+     * QuickShiori SemVer without the leading `v`, e.g. `"0.1.1-rc.1"`.
+     * Includes the release candidate suffix when built from an RC tag.
      */
     readonly version: string;
 
@@ -179,7 +179,7 @@ declare module "quickshiori" {
      * Version strings for each runtime component.
      *
      * @example
-     * console.log(process.versions["quickjs-ng"]); // "0.12.1"
+     * console.log(process.versions["quickjs-ng"]); // "0.19.0"
      */
     readonly versions: {
       /** QuickShiori release version. */

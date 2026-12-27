@@ -6,12 +6,16 @@ QuickShiori 用 [QuickJS-NG](https://github.com/quickjs-ng/quickjs) 执行伺か
 
 ## 安装与最小人格
 
-把相同版本、匹配宿主架构的文件放进 `ghost/master/`，在 `descript.txt` 指定引擎。Windows 下使用 SSP 的 x86 版本，Linux 下使用支持原生 SHIORI 的宿主。
+把相同版本、匹配宿主架构的文件放进 `ghost/master/`，在 `descript.txt` 指定引擎。**按实际加载 SHIORI 的进程选包，不按操作系统位数选包。** 使用 x86 SSP 时，即使系统是 64 位 Windows，也应下载 `windows-i386`。
 
 | 平台 | `descript.txt` | 必需文件 | 可选模块 |
 | --- | --- | --- | --- |
-| Windows x86 | `shiori,quickshiori.dll` | `quickshiori.dll`、`qjs.dll` | `ukadll.dll`、`quickjs_sqlite3.dll`、`ukafmo.dll`、`winrtmc.dll` |
+| Windows x86（`windows-i386`） | `shiori,quickshiori.dll` | `quickshiori.dll`、`qjs.dll` | `ukadll.dll`、`quickjs_sqlite3.dll`、`ukafmo.dll`、`winrtmc.dll` |
+| Windows x64（`windows-amd64`，实验性） | 同上 | 同上 | 同上 |
+| Windows ARM64（`windows-aarch64`，实验性） | 同上 | 同上 | 同上 |
 | Linux x86_64 | `shiori,libquickshiori.so` | `libquickshiori.so`、`libqjs.so` | `ukadll.so`、`quickjs_sqlite3.so` |
+
+两个 64 位 Windows 包只适用于明确支持对应架构的 Baseware 或 SHIORI Wrapper。不能跨架构混用 DLL：引擎、QuickJS、进程内加载的扩展及 SAORI 都要匹配加载进程。独立 PLUGIN 按加载该插件的进程选包。
 
 Linux 发行包按 `$ORIGIN` 加载相邻的 `libqjs.so`，无需改 `LD_LIBRARY_PATH`，也不需要 Wine。Windows 的 `winrtmc_plugin.dll` 是带有内嵌入口脚本的独立 PLUGIN，仍需同版 `qjs.dll`。Windows FMO 和 WinRT 媒体接口不在 Linux 上模拟。
 
@@ -56,7 +60,7 @@ globalThis.__shiori_unload = () => { info('Unloaded'); };
 
 ## 构建和测试
 
-需要 CMake ≥ 3.20、Git、Ninja 和 C++20 编译器。Windows 在 MSVC x86 开发环境中构建，完整媒体模块需要含 C++/WinRT 的 Windows SDK。Linux 使用 GCC 或 Clang。首次配置下载并校验 SQLite 3.55.0 源码；离线可传 `-DFETCHCONTENT_SOURCE_DIR_SQLITE3_EXT=/path/to/unpacked-amalgamation`。QuickJS-NG 固定为 0.19.0。
+需要 CMake ≥ 3.20、Git、Ninja 和 C++20 编译器。Windows 使用 MSVC 和含 C++/WinRT 的 Windows SDK。在目标架构对应的开发者命令提示符（x86、x64 或 ARM64）中运行以下命令，每种架构使用独立构建目录。构建时会运行 `qjsc`，测试时会加载生成的 DLL，因此应在能原生运行目标程序的机器上构建和测试。Linux 使用 GCC 或 Clang。首次配置下载并校验 SQLite 3.55.0 源码；离线可传 `-DFETCHCONTENT_SOURCE_DIR_SQLITE3_EXT=/path/to/unpacked-amalgamation`。QuickJS-NG 固定为 0.19.0。
 
 ```sh
 git submodule update --init --recursive
@@ -72,11 +76,11 @@ cmake --install build --prefix stage --component QuickShiori
 - `-DQUICKSHIORI_YAYA_LIBRARY=/absolute/path/libaya5.so`：用真实的 YAYA 600 双向调用 SHIORI 和 SAORI。
 - `-DQUICKSHIORI_YASSP=/absolute/path/yassp`：由 YASSP 加载测试人格，验证启动、后续请求和退出。两个外部互操作测试需要 Python 3。
 
-[CI](https://github.com/cronfox/quickshiori/actions/workflows/ci.yml) 在 Linux GCC、Linux Clang 检测器和 Windows MSVC x86 上运行 CTest。推送版本标签后，只有全部测试通过且 Windows 和 Linux 包均通过解包检查，才会发布两个平台的安装包。
+[CI](https://github.com/cronfox/quickshiori/actions/workflows/ci.yml) 使用 Linux GCC、Linux Clang 检测器及 Windows MSVC x86、x64、ARM64 运行 CTest。推送版本标签后，只有全部测试通过、四个包均通过解包检查且 Windows 二进制架构与包名一致，才会发布安装包。
 
 - `vX.Y.Z`（如 `v0.1.0`）发布为正式 Release，并更新[最新版本](https://github.com/cronfox/quickshiori/releases/latest)。BETA 是开发阶段，不代表预发行。
 - 带 `-rc` 后缀的标签（如 `v0.1.1-rc1` 或 `v0.1.1-rc.2`）发布为 Pre-release，不更换 Latest。
 
-两种标签的 `X.Y.Z` 均须与 CMake 项目版本一致。安装包文件名保留完整标签和提交短哈希。
+两种标签的 `X.Y.Z` 均须与 CMake 项目版本一致。安装包文件名保留完整标签和提交短哈希。要在本地构建对应的候选版，在配置时加上 `-DQUICKSHIORI_RELEASE_TAG=v0.1.1-rc.1`；此时 `process.version` 为 `0.1.1-rc.1`。
 
 许可证见 [LICENSE](LICENSE)。

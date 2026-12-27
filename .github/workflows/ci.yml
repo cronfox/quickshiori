@@ -14,6 +14,8 @@ jobs:
   build:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
+    env:
+      QUICKSHIORI_RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -34,11 +36,28 @@ jobs:
             package: ''
           - name: Windows i386 / MSVC RelWithDebInfo
             os: windows-2025
+            msvc_arch: x86
             cc: cl
             cxx: cl
             config: RelWithDebInfo
             sanitizers: 'OFF'
             package: windows-i386
+          - name: Windows AMD64 / MSVC RelWithDebInfo (experimental)
+            os: windows-2025
+            msvc_arch: amd64
+            cc: cl
+            cxx: cl
+            config: RelWithDebInfo
+            sanitizers: 'OFF'
+            package: windows-amd64
+          - name: Windows ARM64 / MSVC RelWithDebInfo (experimental)
+            os: windows-11-arm
+            msvc_arch: arm64
+            cc: cl
+            cxx: cl
+            config: RelWithDebInfo
+            sanitizers: 'OFF'
+            package: windows-aarch64
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -46,11 +65,11 @@ jobs:
           submodules: recursive
           persist-credentials: false
 
-      - name: Set up MSVC x86
+      - name: Set up MSVC ${{ matrix.msvc_arch }}
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
         with:
-          arch: x86
+          arch: ${{ matrix.msvc_arch }}
 
       - name: Check out the YAYA 600 reference implementation
         if: matrix.cc == 'gcc'
@@ -84,19 +103,11 @@ jobs:
         shell: bash
         run: |
           version=$(tr -d '\r' < build/quickshiori-version.txt)
-          if [[ ! $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo '::error::Expected a numeric major.minor.patch project version'
+          if [[ $GITHUB_REF_TYPE == tag && $GITHUB_REF_NAME != "v$version" ]]; then
+            echo "::error::Runtime version $version does not match the release tag"
             exit 1
           fi
-          tag="v$version"
-          if [[ $GITHUB_REF_TYPE == tag ]]; then
-            if [[ ! $GITHUB_REF_NAME =~ ^"$tag"(-rc[[:alnum:]._-]*)?$ ]]; then
-              echo "::error::Expected $tag or $tag-rc followed by an optional candidate identifier"
-              exit 1
-            fi
-            tag="$GITHUB_REF_NAME"
-          fi
-          echo "suffix=$tag-${GITHUB_SHA:0:7}" >> "$GITHUB_OUTPUT"
+          echo "suffix=v$version-${GITHUB_SHA:0:7}" >> "$GITHUB_OUTPUT"
 
       - name: Build
         run: cmake --build build --parallel
@@ -136,8 +147,8 @@ jobs:
           required=(saori.js saori-client.js saori.d.ts saori-client.d.ts quickshiori.d.ts ukadll.d.ts)
           if [[ $RUNNER_OS == Windows ]]; then
             cli=qjs.exe
-            required+=(qjs.dll ukafmo.d.ts winrtmc.d.ts)
-            required+=({quickshiori,quickjs_sqlite3,ukadll,ukafmo,winrtmc,winrtmc_plugin}.{dll,pdb})
+            required+=(ukafmo.d.ts winrtmc.d.ts)
+            required+=({quickshiori,quickjs_sqlite3,ukadll,ukafmo,winrtmc,winrtmc_plugin}.pdb)
           else
             cli=qjs
             required+=(libquickshiori.so libqjs.so quickjs_sqlite3.so ukadll.so)
@@ -149,6 +160,10 @@ jobs:
             fi
           done
           "./$cli" -e 'print(navigator.userAgent)' | grep -E '^quickjs-ng/.+'
+
+      - name: Check Windows binary architecture
+        if: runner.os == 'Windows'
+        run: python tests/windows/check_package.py ${{ matrix.package }} unpacked
 
       - name: Upload checked package
         if: matrix.package != ''
@@ -175,24 +190,33 @@ jobs:
           skip-decompress: true
           digest-mismatch: error
 
-      - name: Require both packages for this tag and commit
+      - name: Require all four packages for this tag and commit
         id: assets
         shell: bash
         run: |
           suffix="$GITHUB_REF_NAME-${GITHUB_SHA:0:7}"
-          linux="quickshiori-linux-x86_64-$suffix.tar.gz"
-          windows="quickshiori-windows-i386-$suffix.zip"
-          test -s "$linux"
-          test -s "$windows"
-          echo "files=$linux,$windows" >> "$GITHUB_OUTPUT"
+          files=("quickshiori-linux-x86_64-$suffix.tar.gz" quickshiori-windows-{i386,amd64,aarch64}-"$suffix.zip")
+          for file in "${files[@]}"; do
+            if [[ ! -s $file ]]; then
+              echo "::error::Missing or empty release archive: $file"
+              exit 1
+            fi
+          done
+          (IFS=,; echo "files=${files[*]}") >> "$GITHUB_OUTPUT"
 
-      - name: Upload both archives to a draft, including on retry
+      - name: Upload checked archives to a draft, including on retry
         id: draft
         uses: ncipollo/release-action@339a81892b84b4eeb0f6e744e4574d79d0d9b8dd # v1.21.0
         with:
           tag: ${{ github.ref_name }}
           name: QuickShiori BETA ${{ github.ref_name }}
-          body: Windows i386 and Linux x86_64 binaries built from ${{ github.sha }}.
+          body: |
+            Windows i386 and Linux x86_64 binaries built from ${{ github.sha }}.
+
+            **Experimental:** Windows AMD64 (x64) and AArch64 (ARM64) require a baseware or
+            SHIORI wrapper that explicitly supports the corresponding architecture.
+            For a 32-bit Windows host such as x86 SSP, use the i386 archive even on 64-bit Windows.
+            Keep QuickShiori, QuickJS and all in-process native modules on the same architecture.
           prerelease: ${{ env.PRERELEASE }}
           draft: true
           skipIfReleaseExists: true
