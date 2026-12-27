@@ -2,7 +2,7 @@
 
 QuickShiori 用 [QuickJS-NG](https://github.com/quickjs-ng/quickjs) 执行伺か人格的 JavaScript。它提供 SHIORI 动态库接口，也可以用同一套回调处理 SAORI、PLUGIN 和 HEADLINE 报文。协议内容和 SakuraScript 由脚本生成，不依赖 Node.js。
 
-**Beta。只加载可信的人格、脚本和原生模块。** QuickJS 的 `std`、`os` 和动态库使用宿主进程的权限；运行时不是沙箱。
+**BETA。只加载可信的人格、脚本和原生模块。** QuickJS 的 `std`、`os` 和动态库使用宿主进程的权限；运行时不是沙箱。
 
 ## 安装与最小人格
 
@@ -72,6 +72,11 @@ cmake --install build --prefix stage --component QuickShiori
 - `-DQUICKSHIORI_YAYA_LIBRARY=/absolute/path/libaya5.so`：用真实的 YAYA 600 双向调用 SHIORI 和 SAORI。
 - `-DQUICKSHIORI_YASSP=/absolute/path/yassp`：由 YASSP 加载测试人格，验证启动、后续请求和退出。两个外部互操作测试需要 Python 3。
 
-[CI](https://github.com/cronfox/quickshiori/actions/workflows/ci.yml) 在 Linux GCC、Linux Clang 检测器和 Windows MSVC x86 上运行 CTest。发布标签必须与 CMake 版本一致；全部通过后才将经过解包检查的 Windows 和 Linux 包发布为预发行版。
+[CI](https://github.com/cronfox/quickshiori/actions/workflows/ci.yml) 在 Linux GCC、Linux Clang 检测器和 Windows MSVC x86 上运行 CTest。推送版本标签后，只有全部测试通过且 Windows 和 Linux 包均通过解包检查，才会发布两个平台的安装包。
+
+- `vX.Y.Z`（如 `v0.1.0`）发布为正式 Release，并更新[最新版本](https://github.com/cronfox/quickshiori/releases/latest)。BETA 是开发阶段，不代表预发行。
+- 带 `-rc` 后缀的标签（如 `v0.1.1-rc1` 或 `v0.1.1-rc.2`）发布为 Pre-release，不更换 Latest。
+
+两种标签的 `X.Y.Z` 均须与 CMake 项目版本一致。安装包文件名保留完整标签和提交短哈希。
 
 许可证见 [LICENSE](LICENSE)。
